@@ -57,8 +57,12 @@ def common_increment(native, overlay):
 class OrderQuantity:
     legal: float
     submit: float
-    mainnet_would_reject: bool
+    mainnet_rejection_reason: str | None
     constraint: str | None
+
+    @property
+    def mainnet_would_reject(self):
+        return self.mainnet_rejection_reason is not None
 
 
 def order_quantity(quantity, reference, native, mainnet, protective):
@@ -72,8 +76,14 @@ def order_quantity(quantity, reference, native, mainnet, protective):
     # A compatible Demo close clears actual residual risk even if a legacy position
     # is off the mainnet grid. The two quantities remain visible in the journal.
     submit = round_step(quantity, native.step) if protective else legal
-    overlay_blocks = bool(mainnet and (not legal or (protective and submit != legal)))
-    return OrderQuantity(legal, submit, overlay_blocks, cause)
+    rejection = None
+    if mainnet:
+        mainnet_qty = round_step(quantity, mainnet.step)
+        if mainnet_qty <= 0 or (protective and submit != round_step(submit, mainnet.step)):
+            rejection = "mainnet_step_size"
+        elif cause == "venue_notional" and round_step(quantity, step) * reference < mainnet.minimum:
+            rejection = "mainnet_min_notional"
+    return OrderQuantity(legal, submit, rejection, cause)
 
 
 class BaseFuturesAdapter:
@@ -85,11 +95,16 @@ class BaseFuturesAdapter:
         self.stops = {}
         self.symbol_rules = None
         self.mainnet_rules = {}
+        self.mainnet_spec_overlay = False
+        self.mainnet_specs_at = None
 
     def start(self):
         self.symbol_rules = self.feed.rules()
 
     def refresh_mainnet_specs(self, at):
+        if self.mainnet_spec_overlay and (self.mainnet_specs_at is None or at - self.mainnet_specs_at >= FOUR_HOURS):
+            self.mainnet_rules = self.feed.rules()
+            self.mainnet_specs_at = at
         return self.mainnet_rules
 
     def place_stop(self, request):
@@ -108,9 +123,15 @@ class BaseFuturesAdapter:
 class LocalLivePaperAdapter(BaseFuturesAdapter):
     name = "local-paper"
 
-    def __init__(self, feed=None):
+    def __init__(self, feed=None, *, mainnet_spec_overlay=True):
         super().__init__(feed or BinancePublic())
+        self.mainnet_spec_overlay = mainnet_spec_overlay
         self.quotes = {}
+
+    def start(self):
+        # Paper has no remote venue filters of its own. The public overlay is the
+        # executable filter, above the frozen model's 10 USDT minimum.
+        self.symbol_rules = dict.fromkeys(SYMBOLS, Rules())
 
     def prepare_quotes(self):
         self.quotes = self.feed.quotes()
@@ -157,7 +178,7 @@ class MockExchangeAdapter(LocalLivePaperAdapter):
     name = "mock"
 
     def __init__(self, market):
-        super().__init__(HistoricalFeed(market))
+        super().__init__(HistoricalFeed(market), mainnet_spec_overlay=False)
 
     def prepare_quotes(self):
         pass
@@ -393,13 +414,6 @@ class BinanceFuturesDemoAdapter(CCXTDemo):
     def __init__(self, *, live_mainnet=False, mainnet_spec_overlay=True):
         super().__init__("binanceusdm", "BINANCE", live_mainnet=live_mainnet)
         self.mainnet_spec_overlay = mainnet_spec_overlay
-        self.mainnet_specs_at = None
-
-    def refresh_mainnet_specs(self, at):
-        if self.mainnet_spec_overlay and (self.mainnet_specs_at is None or at - self.mainnet_specs_at >= FOUR_HOURS):
-            self.mainnet_rules = self.feed.rules()
-            self.mainnet_specs_at = at
-        return self.mainnet_rules
 
     def market(self, client_id, symbol, direction, qty, reference, reduce_only, *, modeled):
         if self.mainnet_spec_overlay and not reduce_only:

@@ -257,6 +257,7 @@ class LiveRunner:
                  "reason": reason, "protective": int(protective), "venue_ts_utc": None,
                  "continuous_target_qty": original, "venue_legal_qty": sized.legal, "actual_filled_qty": 0.,
                  "mainnet_would_reject": int(sized.mainnet_would_reject), "reduce_only": int(reduce_only),
+                 "mainnet_rejection_reason": sized.mainnet_rejection_reason,
                  "notional_reference_price": min(self.quote(symbol, direction, reference), reference),
                  "stop_trigger_price": (active.trigger if active else reference) if reason == "stop" else None}
         if blocked:
@@ -297,7 +298,15 @@ class LiveRunner:
     def protect(self, book, symbol, at, reference, *, emergency=True):
         previous = book.stop_ids.get(symbol)
         position = book.pos.get(symbol)
-        opens = self.adapter.open_stops()
+        try:
+            opens = self.adapter.open_stops()
+        except Exception:
+            if position is not None:
+                self.journal.halt(at, f"{symbol} server stop could not be verified")
+                if self.adapter.remote and emergency:
+                    book.reduce(position, position.qty, reference, (at - book.times.origin) // BAR_MS,
+                                "emergency", "open")
+            raise
         if position is None:
             if previous:
                 if previous.client_id in opens:
@@ -340,9 +349,8 @@ class LiveRunner:
         except Exception:
             self.journal.halt(at, f"{symbol} failed protective stop placement or verification")
             if self.adapter.remote and emergency:
-                # Market reduce only after a confirmed uncovered position. Existing protection stays armed.
                 old = opens.get(previous.client_id) if previous else None
-                if old is None or old.quantity + EPS < position.qty:
+                if old is None or abs(old.quantity - position.qty) > EPS:
                     book.reduce(position, position.qty, reference, (at - book.times.origin) // BAR_MS,
                                 "emergency", "open")
             raise
@@ -362,7 +370,8 @@ class LiveRunner:
             "requested_qty": stop.quantity, "filled_qty": 0., "ref_open_price": stop.trigger,
             "status": status, "ts_utc": at, "reason": "catastrophe", "protective": 1, "reduce_only": 1,
             "continuous_target_qty": stop.quantity, "venue_legal_qty": sized.legal, "actual_filled_qty": 0.,
-            "mainnet_would_reject": int(sized.mainnet_would_reject), "stop_trigger_price": stop.trigger})
+            "mainnet_would_reject": int(sized.mainnet_would_reject),
+            "mainnet_rejection_reason": sized.mainnet_rejection_reason, "stop_trigger_price": stop.trigger})
 
     def reconciled(self, book, at, *, stop_events=None):
         _, equity, positions = self.adapter.account()
@@ -375,7 +384,11 @@ class LiveRunner:
             remaining = live[0] if live else 0.
             if remaining < position.qty - EPS:
                 stop = book.stop_ids.get(symbol)
-                realized = self.adapter.stop_fill(stop) if stop else None
+                try:
+                    realized = self.adapter.stop_fill(stop) if stop else None
+                except Exception:
+                    self.journal.halt(at, f"{symbol} native stop fill could not be reconciled")
+                    raise
                 if realized is not None:
                     if (realized.venue_ms is None or not math.isclose(realized.quantity, position.qty - remaining,
                                                                     rel_tol=0, abs_tol=1e-8)):
@@ -387,6 +400,7 @@ class LiveRunner:
                         "ref_open_price": stop.trigger, "reason": "stop", "ts_utc": at,
                         "protective": 1, "reduce_only": 1, "continuous_target_qty": stop.quantity,
                         "venue_legal_qty": sized.legal, "mainnet_would_reject": int(sized.mainnet_would_reject),
+                        "mainnet_rejection_reason": sized.mainnet_rejection_reason,
                         "stop_trigger_price": stop.trigger}, realized)
                     book.cooldowns[symbol] = position.side
                     if stop_events is not None:
@@ -481,18 +495,25 @@ class LiveRunner:
             self.journal.halt(stamp, f"{self.catastrophe_drawdown:.0%} configured catastrophe drawdown")
         return equity
 
-    def snapshots(self, book, stamp):
+    def snapshots(self, book, stamp, *, pre_open_view=False):
         equity = self.equity_guard(book, stamp)
         unrealized = (sum(p.qty * p.side * (p.mark - p.isolated_entry) for p in book.pos.values())
                       if self.adapter.remote else equity - book.cash)
         numbers = {"run_id": book.run_id, "ts_utc": stamp, "cash_usdt": equity - unrealized,
                    "unrealized_pnl": unrealized, "total_equity_usdt": equity,
                    "gross_leverage": book.gross() / equity if equity > 0 else 0.0}
-        opens = self.adapter.open_stops()
+        try:
+            opens = self.adapter.open_stops()
+        except Exception:
+            if book.pos:
+                self.journal.halt(stamp, "server stop verification failed while holding exposure")
+            raise
         for symbol, short in zip(SYMBOLS, ("btc", "eth")):
             position, stop = book.pos.get(symbol), book.stop_ids.get(symbol)
             numbers[f"{short}_qty"] = position.qty if position else 0.
-            covered = position and stop and opens.get(stop.client_id) == stop and stop.quantity + EPS >= position.qty
+            covered = position and stop and opens.get(stop.client_id) == stop and abs(stop.quantity - position.qty) <= EPS
+            if position and not covered and not pre_open_view:
+                self.journal.halt(stamp, f"{symbol} missing or unconfirmed server stop for held quantity")
             numbers[f"active_{short}_stop"] = stop.trigger if covered else None
         self.journal.row("equity_snapshots", numbers)
 
@@ -537,7 +558,7 @@ class LiveRunner:
         return accepted
 
     def record_decision_quantities(self, book, boundary, targets, theoretical):
-        rows = self.journal.db.execute("SELECT symbol,side,venue_legal_qty,actual_filled_qty,mainnet_would_reject "
+        rows = self.journal.db.execute("SELECT symbol,side,venue_legal_qty,actual_filled_qty,mainnet_would_reject,mainnet_rejection_reason "
             "FROM orders_and_fills WHERE run_id=? AND ts_utc=? AND reason IN ('entry','resize_up','resize_down','signal_exit') "
             "AND (status IN ('blocked','filled','partial') OR (status='intent' AND NOT EXISTS "
             "(SELECT 1 FROM orders_and_fills AS terminal WHERE terminal.run_id=orders_and_fills.run_id AND "
@@ -551,6 +572,8 @@ class LiveRunner:
                 "venue_legal_qty": sum(sign * (row["venue_legal_qty"] or 0.) for sign, row in zip(signs, orders)),
                 "actual_filled_qty": sum(sign * (row["actual_filled_qty"] or 0.) for sign, row in zip(signs, orders)),
                 "mainnet_would_reject": int(any(r["mainnet_would_reject"] for r in orders)),
+                "mainnet_rejection_reason": ",".join(sorted({r["mainnet_rejection_reason"] for r in orders
+                                                            if r["mainnet_rejection_reason"]})) or None,
                 "actual_position_qty": book.pos[symbol].qty if symbol in book.pos else 0.})
 
     def close_previous(self, book, closed, start, boundary, had_state):
@@ -569,7 +592,7 @@ class LiveRunner:
                         pre_open.stop_ids.pop(symbol)
                     pre_open.cooldowns[symbol] = pos.side
                     pre_open.cash += fill.quantity * pos.side * (fill.price - pos.basis) - fill.fee
-            self.snapshots(pre_open, boundary - 1)
+            self.snapshots(pre_open, boundary - 1, pre_open_view=True)
             return pre_open
         if not had_state:
             self.snapshots(book, boundary - 1)
@@ -675,7 +698,7 @@ class LiveRunner:
                     bid, ask = getattr(self.adapter, "quotes", {}).get(symbol, (None, None))
                     self.journal.row("execution_specs", {"ts_utc": boundary, "symbol": symbol,
                         "native": json.dumps(asdict(rules)), "mainnet": json.dumps(asdict(overlay)) if overlay else None,
-                        "bid": bid, "ask": ask})
+                        "mainnet_specs_at_utc": self.adapter.mainnet_specs_at if overlay else None, "bid": bid, "ask": ask})
                 if self.adapter.remote:
                     for symbol, mark in self.adapter.risk_marks.items():
                         bars[symbol] = replace(bars[symbol], mark_open=mark)

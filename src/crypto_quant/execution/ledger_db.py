@@ -56,6 +56,7 @@ ORDER_TELEMETRY = {
     "mainnet_would_reject": "INTEGER", "reduce_only": "INTEGER", "stop_trigger_price": "REAL",
     "trigger_time_utc": "INTEGER", "actual_fill_price": "REAL", "stop_slippage_bps": "REAL",
     "trigger_time_source": "TEXT", "notional_reference_price": "REAL",
+    "mainnet_rejection_reason": "TEXT",
 }
 
 
@@ -64,7 +65,8 @@ def has_table(conn, name):
 
 
 def warmup_segments(conn, meta):
-    initial = (meta["started_utc"], meta["warmup_start"])
+    anchor = meta["warmup_start_utc"] if "warmup_start_utc" in meta.keys() else meta["warmup_start"]
+    initial = (meta["started_utc"], anchor)
     return [initial, *map(tuple, conn.execute("SELECT start_utc,anchor_utc FROM warmup_segments ORDER BY start_utc"))] if (
         has_table(conn, "warmup_segments")) else [initial]
 
@@ -118,10 +120,17 @@ class Journal:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         with self.atomic():
-            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(orders_and_fills)")}
-            for name, storage in ORDER_TELEMETRY.items():
-                if name not in columns:
-                    self.db.execute(f"ALTER TABLE orders_and_fills ADD COLUMN {name} {storage}")
+            self.add_columns("orders_and_fills", ORDER_TELEMETRY)
+            self.add_columns("decision_quantities", {"mainnet_rejection_reason": "TEXT"})
+            self.add_columns("execution_specs", {"mainnet_specs_at_utc": "INTEGER"})
+            self.add_columns("account_meta", {"warmup_start_utc": "INTEGER"})
+            self.db.execute("UPDATE account_meta SET warmup_start_utc=warmup_start WHERE warmup_start_utc IS NULL")
+
+    def add_columns(self, table, definitions):
+        columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+        for name, storage in definitions.items():
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {storage}")
 
     def close(self):
         self.db.close()
@@ -142,8 +151,9 @@ class Journal:
 
     def create(self, adapter, capital, code_hash, start, warmup):
         self.db.execute("INSERT OR IGNORE INTO account_meta("
-                        "slot,run_id,adapter,initial_capital_usdt,frozen_code_sha256,started_utc,peak_equity_usdt,warmup_start)"
-                        " VALUES(1,?,?,?,?,?,?,?)", (uuid4().hex, adapter, capital, code_hash, start, capital, warmup))
+                        "slot,run_id,adapter,initial_capital_usdt,frozen_code_sha256,started_utc,peak_equity_usdt,"
+                        "warmup_start,warmup_start_utc) VALUES(1,?,?,?,?,?,?,?,?)",
+                        (uuid4().hex, adapter, capital, code_hash, start, capital, warmup, warmup))
         row = self.meta()
         if (row["adapter"], row["initial_capital_usdt"], row["frozen_code_sha256"]) != (adapter, capital, code_hash):
             raise ValueError("Adapter, starting capital or frozen code differs from the recorded run")

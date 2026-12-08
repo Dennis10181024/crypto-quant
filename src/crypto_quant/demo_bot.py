@@ -1,15 +1,16 @@
 """Demo execution CLI. Local paper mode uses public market data without API keys."""
 import argparse
 from contextlib import closing
+import json
 from pathlib import Path
 import time
 
-from .config import BAR_MS, ROOT
+from .config import BAR_MS, ROOT, SYMBOLS
 from .data_collector import atomic_bytes
 from .execution.adapters import BinanceFuturesDemoAdapter, BybitV5DemoAdapter, LocalLivePaperAdapter
 from .execution.environment import load_env
 from .execution.ledger_db import Journal, exclusive_runner
-from .execution.live_runner import DB_DEFAULT, LiveRunner, verify_frozen
+from .execution.live_runner import DB_DEFAULT, WARMUP_BARS, LiveRunner, verify_frozen
 from .execution.market import BUFFER_MS, FOUR_HOURS, iso, now_ms
 
 
@@ -21,9 +22,15 @@ def smoke(path, runner, result, observed_now):
                                      "WHERE interval='4h' GROUP BY symbol").fetchall()
     newest = runner.journal.db.execute("SELECT symbol, MAX(open_ms) AS last_open FROM candles "
                                        "WHERE interval='15m' GROUP BY symbol").fetchall()
-    lines = ["# Phase 3 Binance live-feed smoke", "",
+    specs = runner.journal.db.execute("SELECT symbol,mainnet,mainnet_specs_at_utc FROM execution_specs "
+                                      "WHERE ts_utc=? ORDER BY symbol", (result["boundary"],)).fetchall()
+    if ({r["symbol"] for r in warm if r["n"] >= WARMUP_BARS} != set(SYMBOLS)
+            or {r["symbol"] for r in specs if r["mainnet"] and r["mainnet_specs_at_utc"] is not None} != set(SYMBOLS)):
+        raise RuntimeError("Smoke verification needs a full closed 4H warm-up and public exchangeInfo for both symbols")
+    lines = ["# Phase 3.1 Binance live-feed smoke", "",
              f"**PASS** at {iso(observed_now)} UTC using public Binance USDⓈ-M data and the local paper adapter.", "",
              f"- Heartbeat boundary {iso(result['boundary'])}.",
+             f"- Saved warm-up anchor {iso(runner.journal.meta()['warmup_start_utc'])}.",
              f"- Frozen strategy SHA-256 {runner.code_hash}.",
              f"- Initial capital {runner.capital:.2f} USDT. Observed paper equity {result['equity']:.4f} USDT.",
              f"- Positions {result['positions']}. Executions {result['orders']}. HALT_NEW_ENTRIES {result['halted']}.",
@@ -33,6 +40,12 @@ def smoke(path, runner, result, observed_now):
     lines += [f"- {r['symbol']} latest closed 15m timestamp {iso(r['last_open'] + BAR_MS - 1)}." for r in newest]
     lines += [f"- {symbol} bookTicker bid {bid:.4f} and ask {ask:.4f}."
               for symbol, (bid, ask) in adapter.quotes.items()]
+    lines += ["", "## Mainnet exchangeInfo overlay", "",
+              "The read-only public snapshot was saved in SQLite and applied to this paper heartbeat.", ""]
+    for row in specs:
+        rules = json.loads(row["mainnet"])
+        lines.append(f"- {row['symbol']} stepSize {rules['step']}, tickSize {rules['tick']}, "
+                     f"MIN_NOTIONAL {rules['minimum']:g} USDT. Cache boundary {iso(row['mainnet_specs_at_utc'])}.")
     lines += ["", "The keyless test verifies public data, UTC scheduling, frozen hash checks and SQLite telemetry. "
               "A smoke heartbeat outside a 4H opening records telemetry without a historical rebalance. "
               "Credentialed exchange Demo fills and native stop endpoints require a separate account integration test."]
@@ -51,8 +64,8 @@ def main(argv=None):
     parser.add_argument("--smoke-report", type=Path)
     parser.add_argument("--live-mainnet", action="store_true")
     parser.add_argument("--mainnet-spec-overlay", action=argparse.BooleanOptionalAction, default=True,
-                        help="Apply public mainnet exchangeInfo to Binance Demo sizing (default on)")
-    parser.add_argument("--catastrophe-drawdown", type=float,
+                        help="Apply public mainnet exchangeInfo to Binance Demo and local paper sizing (default on)")
+    parser.add_argument("--catastrophe-drawdown-halt", "--catastrophe-drawdown", type=float,
                         help="Optional hard halt as a fraction of peak equity, at least 0.25")
     opts = parser.parse_args(argv)
     load_env(ROOT / ".env")
@@ -62,8 +75,8 @@ def main(argv=None):
         if os.environ.get("I_UNDERSTAND_REAL_MONEY") != "YES":
             parser.error("Mainnet requires I_UNDERSTAND_REAL_MONEY=YES")
         parser.error("Phase 3 has no private production order routes")
-    if opts.smoke_report and not (opts.once and opts.adapter == "local-paper"):
-        parser.error("--smoke-report requires --once with local-paper")
+    if opts.smoke_report and not (opts.once and opts.adapter == "local-paper" and opts.mainnet_spec_overlay):
+        parser.error("--smoke-report requires --once with local-paper and the mainnet overlay")
     verify_frozen()
     if opts.init:
         with exclusive_runner(opts.db), closing(Journal(opts.db)):
@@ -71,11 +84,13 @@ def main(argv=None):
         return 0
     if opts.adapter == "binance-demo":
         adapter = BinanceFuturesDemoAdapter(mainnet_spec_overlay=opts.mainnet_spec_overlay)
+    elif opts.adapter == "local-paper":
+        adapter = LocalLivePaperAdapter(mainnet_spec_overlay=opts.mainnet_spec_overlay)
     else:
-        adapter = {"local-paper": LocalLivePaperAdapter, "bybit-demo": BybitV5DemoAdapter}[opts.adapter]()
+        adapter = BybitV5DemoAdapter()
     try:
         with exclusive_runner(opts.db), closing(Journal(opts.db)) as journal:
-            runner = LiveRunner(journal, adapter, opts.capital, catastrophe_drawdown=opts.catastrophe_drawdown)
+            runner = LiveRunner(journal, adapter, opts.capital, catastrophe_drawdown=opts.catastrophe_drawdown_halt)
             if opts.once:
                 stamp = now_ms()
                 result = runner.cycle(stamp)

@@ -295,6 +295,7 @@ def test_v31_binance_demo_uses_mainnet_exchange_info(official, tmp_path, monkeyp
                                   "AND status IN ('blocked','filled') ORDER BY ts_utc").fetchall()
         assert [(r["continuous_target_qty"], r["venue_legal_qty"], r["actual_filled_qty"], r["mainnet_would_reject"])
                 for r in rows] == [(.0019, 0., 0., 1), (.0029, .002, .002, 0)]
+        assert [r["mainnet_rejection_reason"] for r in rows] == ["mainnet_min_notional", None]
 
 
 def test_v31_warmup_matches_long_offline_oos_seed(official, tmp_path):
@@ -307,14 +308,15 @@ def test_v31_warmup_matches_long_offline_oos_seed(official, tmp_path):
     with closing(journal):
         anchor = journal.meta()["warmup_start"]
         assert (at - anchor) // FOUR_HOURS >= 1000
-        _, shadow, _ = market_window(runner.adapter.feed, anchor, at, at + 72 * FOUR_HOURS)
+        assert journal.meta()["warmup_start_utc"] == anchor
+        _, shadow, _ = market_window(runner.adapter.feed, anchor, at, at + 168 * FOUR_HOURS)
         warmup = load_warmup()
         for symbol in SYMBOLS:
             rates = pd.concat([warmup[symbol]["funding"], official[symbol]["funding"]], ignore_index=True)
             full = pd.concat([warmup[symbol]["4h"], official[symbol]["4h"]], ignore_index=True)
             scores = shadow[symbol].set_index("close_ms").score
             offline = four_hour_features(full, rates).set_index("close_ms").loc[scores.index, "score"]
-            assert len(scores) == 72 and offline.notna().all()
+            assert len(scores) == 168 and offline.notna().all()
             assert (scores - offline).abs().max() < 1e-5
             assert ((scores >= .25) == (offline >= .25)).all()
             assert scores.loc[at - 1] == runner.frames[symbol].iloc[-1].score
@@ -333,7 +335,7 @@ def test_v31_drawdown_alert_does_not_halt_but_missing_stop_does(official, tmp_pa
         monkeypatch.setattr("crypto_quant.execution.agent_supervisor.push", lambda url, message: notifications.append(message))
         assert not supervise(journal.path, tmp_path / "absent.md", tmp_path / "status.md", now=at + 2, notify=True)
         assert "15%" in notifications[0] and not runner.halted()
-        book.cash = 239
+        book.cash = 238.5
         runner.snapshots(book, at + 3)
         assert "20%" in journal.db.execute("SELECT detail FROM audit WHERE category='drawdown_alert' "
                                           "ORDER BY ts_utc DESC LIMIT 1").fetchone()[0]
@@ -385,6 +387,74 @@ def test_v31_shadow_replays_overlay_rounding_with_stateful_sizes(official, tmp_p
         assert result["signal_parity_pct"] == result["order_spec_parity"] == result["order_parity"] == 100., result
         assert result["fee_funding_attribution_diff"] == pytest.approx({"fee_usdt": 0., "funding_usdt": 0.})
         assert result["realized_vs_modeled_slippage_bps"]["difference"] == pytest.approx(0.)
+        attribution = result["fee_funding_equity_attribution"]
+        assert attribution["reconciled"] and attribution["unattributed_equity_delta_usdt"] == pytest.approx(0.)
+        assert not attribution["order_deltas"] and not attribution["funding_deltas"]
+        assert result["native_stop_samples"] == 0 and result["live_readiness_gate"] == "INSUFFICIENT"
         assert journal.db.execute("SELECT 1 FROM orders_and_fills WHERE status='filled' "
                                   "AND continuous_target_qty>venue_legal_qty LIMIT 1").fetchone()
         assert journal.db.execute("SELECT COUNT(*) FROM decision_quantities").fetchone()[0] >= 90
+
+
+def test_v31_paper_overlay_enabled_by_default_and_can_be_disabled(official, monkeypatch):
+    from crypto_quant.execution.adapters import LocalLivePaperAdapter
+
+    feed = MockExchangeAdapter(official).feed
+    specs = dict.fromkeys(SYMBOLS, Rules("0.001", "0.1", 50.))
+    calls = []
+    monkeypatch.setattr(feed, "rules", lambda: calls.append(True) or specs)
+    paper = LocalLivePaperAdapter(feed)
+    paper.start()
+    at = instant("2025-10-01T00:15:00Z")
+    assert paper.refresh_mainnet_specs(at) == specs
+    assert paper.refresh_mainnet_specs(at + BAR_MS) == specs and len(calls) == 1
+    plain = LocalLivePaperAdapter(feed, mainnet_spec_overlay=False)
+    plain.start()
+    assert plain.refresh_mainnet_specs(at) == {} and len(calls) == 1
+
+
+def test_v31_unverified_stop_after_partial_entry_attempts_reduce_only_flatten(official, tmp_path, monkeypatch):
+    journal, runner, _ = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        symbol = "BTCUSDT"
+        book = Book(runner, journal.meta())
+        runner.adapter.remote = True
+        calls = []
+
+        def market(cid, symbol, direction, qty, reference, reduce_only, *, modeled):
+            calls.append((qty, reduce_only))
+            return Fill(cid, qty if reduce_only else qty / 2, reference, 0.)
+
+        def unavailable():
+            raise RuntimeError("stop confirmation unavailable")
+
+        monkeypatch.setattr(runner.adapter, "market", market)
+        monkeypatch.setattr(runner.adapter, "open_stops", unavailable)
+        price = 47_822.5
+        bar = Bar(price, price, price, price, price, price, price, price, 0., True, 1.)
+        with pytest.raises(RuntimeError, match="stop confirmation unavailable"):
+            book.add(symbol, 1, .002, bar, Target(.4, trail_gap=1000., trail_close=price), 0)
+        assert calls == [(.002, False), (.001, True)]
+        assert not book.pos and runner.halted()
+
+
+def test_v31_equity_attribution_explains_costs_and_surfaces_missing_cash():
+    from crypto_quant.execution.parity_reconciler import execution_attribution
+
+    fill = {"symbol": "BTCUSDT", "filled_qty": 1., "fee_usdt": .5}
+    fills = [{**fill, "execution_ms": 0, "side": "buy", "reason": "entry", "ref_open_price": 100., "fill_price": 101.},
+             {**fill, "execution_ms": BAR_MS, "side": "sell", "reason": "stop", "ref_open_price": 105., "fill_price": 104.}]
+    shadow = {"events": [(0, "BTCUSDT", "buy", "entry", 1., .2, .4),
+                         (BAR_MS, "BTCUSDT", "sell", "stop", 1., .2, .4)],
+              "equity": 304.8, "gross_equity": 305., "funding": 1., "funding_events": {(0, "BTCUSDT"): 1.}}
+    mark = {s: {"15m": pd.DataFrame({"mark_close": [105.]})} for s in SYMBOLS}
+    close = {"btc_qty": 0., "eth_qty": 0., "total_equity_usdt": 302.5}
+    funding = {(0, "BTCUSDT"): .5}
+    result = execution_attribution(fills, funding, close, mark, shadow, 300.)
+    assert result["reconciled"] and result["unattributed_equity_delta_usdt"] == pytest.approx(0.)
+    assert result["fee_delta_usdt"] == pytest.approx(.6)
+    assert result["execution_slippage_delta_usdt"] == pytest.approx(1.2)
+    assert result["funding_delta_usdt"] == pytest.approx(-.5)
+    assert len(result["order_deltas"]) == 2 and len(result["funding_deltas"]) == 1
+    close["total_equity_usdt"] -= .1
+    assert not execution_attribution(fills, funding, close, mark, shadow, 300.)["reconciled"]
