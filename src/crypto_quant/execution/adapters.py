@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from math import lcm
 import os
+import re
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -252,7 +253,13 @@ class CCXTDemo(BaseFuturesAdapter):
                         if not any(code in str(exc) for code in ("-4059", "110025")):
                             raise
                 if not self.bybit:
-                    exchange.set_margin_mode("isolated", name)
+                    try:
+                        exchange.set_margin_mode("isolated", name)
+                    except Exception as exc:
+                        message = str(exc)
+                        if (type(exc).__name__ != "MarginModeAlreadySet" and not re.search(r"(?<!\d)-4046(?!\d)", message)
+                                and "no need to change margin type" not in message.lower()):
+                            raise
                 try:
                     exchange.set_leverage(1, name)
                 except Exception as exc:

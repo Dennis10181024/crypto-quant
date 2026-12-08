@@ -562,3 +562,71 @@ def test_v31b_own_equity_uses_actual_opening_balance_and_own_funding_events():
     assert actual["reconciled"] and actual["unattributed_demo_equity_delta_usdt"] == pytest.approx(0.)
     assert actual["starting_equity_delta_usdt"] == pytest.approx(.03)
     assert actual["funding_delta_usdt"] == pytest.approx(.5)
+
+
+@pytest.mark.parametrize("failure", ["typed", "code", "message", "unrelated", "different_code"])
+def test_binance_demo_start_retries_already_isolated_symbols(failure, monkeypatch):
+    from unittest.mock import Mock
+    import ccxt
+
+    monkeypatch.setenv("BINANCE_DEMO_API_KEY", "test-fixture")
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", "test-fixture")
+    adapter = BinanceFuturesDemoAdapter()
+    errors = {"typed": ccxt.MarginModeAlreadySet("already configured"),
+              "code": ccxt.ExchangeError('{"code":-4046}'),
+              "message": ccxt.ExchangeError("No need to change margin type."),
+              "unrelated": ccxt.AuthenticationError("invalid test-fixture credential"),
+              "different_code": ccxt.ExchangeError('{"code":-40460}')}
+    exchange = Mock()
+    exchange.fetch_positions.return_value = []
+    exchange.set_position_mode.side_effect = ccxt.ExchangeError('{"code":-4059}')
+    exchange.set_margin_mode.side_effect = errors[failure]
+    exchange.set_leverage.return_value = {"leverage": 1}
+    exchange.market.return_value = {"contractSize": 1, "limits": {"cost": {"min": 50.}},
+                                    "info": {}, "precision": {"amount": .001, "price": .1}}
+    adapter.exchange = exchange
+    if failure in ("unrelated", "different_code"):
+        with pytest.raises(type(errors[failure])) as raised:
+            adapter.start()
+        assert raised.value is errors[failure]
+        exchange.set_leverage.assert_not_called()
+    else:
+        adapter.start()
+        assert set(adapter.symbol_rules) == set(SYMBOLS)
+        for name in adapter.names.values():
+            exchange.set_margin_mode.assert_any_call("isolated", name)
+            exchange.set_leverage.assert_any_call(1, name)
+
+
+def test_native_discord_push_identifies_the_application(monkeypatch):
+    from unittest.mock import MagicMock
+    from crypto_quant.execution import agent_supervisor
+
+    opener = MagicMock()
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: opener)
+    agent_supervisor.push("https://discord.com/api/webhooks/example/mock-token", "test status")
+    request = opener.open.call_args.args[0]
+    assert request.get_method() == "POST"
+    assert request.get_header("Content-type") == "application/json"
+    assert request.get_header("User-agent") == "DiscordBot (https://github.com/Dennis10181024/crypto-quant, 3.1c)"
+
+
+def test_duplicate_heartbeat_verifies_fresh_private_start_without_replaying(official, tmp_path, monkeypatch):
+    journal, _, start = initialize(tmp_path, official)
+    with closing(journal):
+        existing = list(journal.db.iterdump())
+        adapter = MockExchangeAdapter(official)
+        adapter.remote = True
+        calls = []
+        start_adapter = adapter.start
+
+        def record_start():
+            calls.append(True)
+            start_adapter()
+
+        monkeypatch.setattr(adapter, "start", record_start)
+        restarted = LiveRunner(journal, adapter)
+        assert restarted.cycle(start + 5500) == {"status": "duplicate", "boundary": start, "startup_verified": True}
+        assert restarted.cycle(start + 6000)["status"] == "duplicate"
+        assert calls == [True]
+        assert list(journal.db.iterdump()) == existing

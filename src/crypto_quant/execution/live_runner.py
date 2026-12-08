@@ -638,7 +638,19 @@ class LiveRunner:
             raise
         meta = self.journal.meta()
         if meta is not None and meta["last_boundary"] is not None and boundary <= meta["last_boundary"]:
-            return {"status": "duplicate", "boundary": boundary}
+            result = {"status": "duplicate", "boundary": boundary}
+            if self.adapter.remote and self.adapter.symbol_rules is None:
+                identity = (meta["adapter"], meta["initial_capital_usdt"], meta["frozen_code_sha256"])
+                if identity != (self.adapter.name, self.capital, self.code_hash):
+                    raise ValueError("Adapter, starting capital or frozen code differs from the recorded run")
+                # A fresh private process verifies venue setup even when no bar needs execution.
+                try:
+                    self.adapter.start()
+                except Exception as exc:
+                    self.journal.error(boundary, type(exc).__name__)
+                    raise
+                result["startup_verified"] = True
+            return result
         anchor = boundary // FOUR_HOURS * FOUR_HOURS - WARMUP_BARS * FOUR_HOURS
         meta = self.journal.create(self.adapter.name, self.capital, self.code_hash, boundary, anchor)
         self.journal.retire_legacy_drawdown_halt(boundary)

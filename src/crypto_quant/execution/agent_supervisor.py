@@ -55,7 +55,10 @@ def push(url, message):
             return None
 
     data = json.dumps({"content": message[:1800], "allowed_mentions": {"parse": []}}).encode()
-    request = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    request = Request(url, data=data, headers={
+        "Content-Type": "application/json",
+        "User-Agent": "DiscordBot (https://github.com/Dennis10181024/crypto-quant, 3.1c)",
+    }, method="POST")
     with build_opener(NoRedirect).open(request, timeout=12) as response:
         response.read()
 
