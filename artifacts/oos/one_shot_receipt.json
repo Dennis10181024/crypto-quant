@@ -1,0 +1,13 @@
+{
+  "status": "completed",
+  "utc_started": "2026-12-08T02:44:45.766968+00:00",
+  "phase15_commit": "e77269ac15e19647cfbd2eee850e32311aede063",
+  "protocol_sha256": "d8596d752f6f9db31d357ba6dcf0815013d764e549062b4979a1a80c5a8920b1",
+  "inputs_sha256": "8b6e11b809fc75ec66d812b5ff85a19f074bf0a81a796de1b0f9fd752dab95c1",
+  "utc_finished": "2026-12-08T02:45:25.804080+00:00",
+  "outputs": {
+    "final_oos_metrics.json": "9a73d1305ad7dfa0167ac33bc038630b5e7c7989a900638f0aeb89648349346b",
+    "final_oos_report.md": "54676bc21ef18b8d3b895601c1a38f526b348e5ed29f625cead0de485974d67a",
+    "t2_lo_oos_trades.csv": "14c73369416e7646774b9cf0531095f84eb3bf757bf631d3d64dd6a0e3c74c10"
+  }
+}

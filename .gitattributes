@@ -1,0 +1,6 @@
+artifacts/oos/*.md text eol=lf
+artifacts/oos/*.json text eol=lf
+artifacts/oos/*.csv -text whitespace=cr-at-eol
+src/crypto_quant/strategies/trend_strategies.py text eol=lf
+src/crypto_quant/trend_engine.py text eol=lf
+configs/phase1_snr.yaml text eol=lf
