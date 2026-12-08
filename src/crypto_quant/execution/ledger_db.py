@@ -39,6 +39,16 @@ CREATE TABLE IF NOT EXISTS funding_source (
  symbol TEXT NOT NULL, source_ms INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(symbol,source_ms));
 CREATE TABLE IF NOT EXISTS audit (
  ts_utc INTEGER NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(ts_utc, category, detail));
+CREATE TRIGGER IF NOT EXISTS immutable_operator_resume_update BEFORE UPDATE ON audit
+ WHEN OLD.category = 'operator_resume' OR NEW.category = 'operator_resume'
+ BEGIN SELECT RAISE(ABORT, 'operator_resume audit is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_operator_resume_delete BEFORE DELETE ON audit
+ WHEN OLD.category = 'operator_resume'
+ BEGIN SELECT RAISE(ABORT, 'operator_resume audit is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_operator_resume_replace BEFORE INSERT ON audit
+ WHEN NEW.category = 'operator_resume' AND EXISTS (
+  SELECT 1 FROM audit WHERE ts_utc=NEW.ts_utc AND category=NEW.category AND detail=NEW.detail)
+ BEGIN SELECT RAISE(ABORT, 'operator_resume audit is append-only'); END;
 CREATE TABLE IF NOT EXISTS execution_specs (
  ts_utc INTEGER NOT NULL, symbol TEXT NOT NULL, native TEXT NOT NULL, mainnet TEXT, bid REAL, ask REAL,
  PRIMARY KEY(ts_utc, symbol));
@@ -49,6 +59,9 @@ CREATE TABLE IF NOT EXISTS decision_quantities (
  continuous_target_qty REAL, venue_legal_qty REAL NOT NULL, actual_filled_qty REAL NOT NULL,
  mainnet_would_reject INTEGER NOT NULL, actual_position_qty REAL NOT NULL,
  PRIMARY KEY(run_id, timestamp_4h_utc, symbol));
+CREATE TABLE IF NOT EXISTS decision_state (
+ run_id TEXT NOT NULL, timestamp_4h_utc INTEGER NOT NULL, payload TEXT NOT NULL,
+ PRIMARY KEY(run_id, timestamp_4h_utc));
 """
 
 ORDER_TELEMETRY = {
@@ -57,6 +70,8 @@ ORDER_TELEMETRY = {
     "trigger_time_utc": "INTEGER", "actual_fill_price": "REAL", "stop_slippage_bps": "REAL",
     "trigger_time_source": "TEXT", "notional_reference_price": "REAL",
     "mainnet_rejection_reason": "TEXT",
+    "pre_order_equity_usdt": "REAL", "pre_order_pos_qty": "REAL", "sizing_mark_price": "REAL",
+    "execution_phase": "TEXT",
 }
 
 
@@ -171,6 +186,24 @@ class Journal:
         self.db.execute("UPDATE account_meta SET halt_flag=1, halt_reason=COALESCE(halt_reason, ?) WHERE slot=1",
                         (reason,))
         self.audit(ts, "HALT_NEW_ENTRIES", reason)
+
+    def clear_halt(self, ts, reason, frozen_hash):
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("An operator explanation is required to clear a halt")
+        with self.atomic():
+            account = self.meta()
+            if account is None or account["frozen_code_sha256"] != frozen_hash:
+                raise ValueError("Journal has no account matching the verified frozen strategy")
+            if json.loads(account["state_json"]).get("pending_buy") is not None:
+                raise ValueError("Cannot clear halt while pending_buy is unresolved")
+            details = {"resume_id": uuid4().hex, "reason": reason, "run_id": account["run_id"],
+                       "prior_halt_reason": account["halt_reason"], "prior_supervisor_reason": account["supervisor_reason"],
+                       "prior_halt_flag": account["halt_flag"], "prior_supervisor_halt": account["supervisor_halt"],
+                       "prior_api_errors": account["api_errors"], "prior_phase": account["phase"]}
+            self.db.execute("INSERT INTO audit VALUES (?, 'operator_resume', ?)", (ts, json.dumps(details, ensure_ascii=False)))
+            self.db.execute("UPDATE account_meta SET halt_flag=0, halt_reason=NULL, supervisor_halt=0, "
+                            "supervisor_reason=NULL, api_errors=0, phase='ready' WHERE slot=1")
 
     def retire_legacy_drawdown_halt(self, ts):
         meta = self.meta()

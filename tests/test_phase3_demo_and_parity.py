@@ -139,7 +139,8 @@ def test_native_stop_uses_venue_fill_time_at_the_next_open(official, tmp_path, o
         assert not book.pos and book.cooldowns["BTCUSDT"] == 1
         assert bool(view.pos) == (offset > 0)
         assert bool(view.cooldowns.get("BTCUSDT")) == (offset < 0)
-        assert journal.db.execute("SELECT venue_ts_utc FROM orders_and_fills WHERE reason='stop'").fetchone()[0] == boundary + offset
+        event = journal.db.execute("SELECT venue_ts_utc,execution_phase FROM orders_and_fills WHERE reason='stop'").fetchone()
+        assert tuple(event) == (boundary + offset, "venue_open" if offset > 0 else "venue")
 
 
 def test_drawdown_stale_feed_and_three_consecutive_api_errors(official, tmp_path):
@@ -458,3 +459,106 @@ def test_v31_equity_attribution_explains_costs_and_surfaces_missing_cash():
     assert len(result["order_deltas"]) == 2 and len(result["funding_deltas"]) == 1
     close["total_equity_usdt"] -= .1
     assert not execution_attribution(fills, funding, close, mark, shadow, 300.)["reconciled"]
+
+
+def test_v31b_stateful_bookticker_parity_and_tamper_detection(official, tmp_path):
+    from crypto_quant.execution.adapters import HistoricalFeed, LocalLivePaperAdapter
+
+    class BookTicker(LocalLivePaperAdapter):
+        def prepare_quotes(self):
+            opening = self.feed.opening(self.boundary)
+            self.quotes = {s: (bar.open * .9999, bar.open * 1.0001) for s, bar in opening.items()}
+
+    feed = HistoricalFeed(official)
+    feed.rules = lambda: {"BTCUSDT": Rules("0.001", "0.1", 50.), "ETHUSDT": Rules("0.001", "0.01", 20.)}
+    adapter = BookTicker(feed)
+    start, end = instant("2025-10-01T00:00:00Z"), instant("2025-10-22T00:00:00Z")
+    with closing(Journal(tmp_path / "paper.db")) as journal:
+        runner = LiveRunner(journal, adapter, capital=1500)
+        for at in range(start, end + 1, BAR_MS):
+            adapter.boundary = at
+            runner.cycle(at + 5000)
+        path = tmp_path / "parity.md"
+        baseline = report(compare(journal.path, feed, now=end + 5000), path)
+        assert baseline["order_parity"] < 100., baseline
+        assert baseline["gate"] != "FAIL", baseline
+        assert baseline["shadow_order_drift_count"] > 0
+        assert baseline["signal_parity_pct"] == baseline["order_spec_parity"] == baseline["action_parity_pct"] == 100.
+        assert baseline["fee_funding_equity_attribution"]["reconciled"]
+        assert baseline["net_return_tracking_error"] != 0. and baseline["slippage_bps"] < 10.
+        assert not supervise(journal.path, path, tmp_path / "status.md", now=end + 5000)
+        assert not journal.meta()["supervisor_halt"]
+
+        row = journal.db.execute("SELECT rowid,venue_legal_qty FROM orders_and_fills WHERE status='filled' AND reason='entry' LIMIT 1").fetchone()
+        journal.db.execute("UPDATE orders_and_fills SET venue_legal_qty=venue_legal_qty+.001 WHERE rowid=?", (row["rowid"],))
+        tampered = compare(journal.path, feed, now=end + 5000)
+        assert tampered["gate"] == "FAIL" and tampered["order_spec_parity"] < 100.
+        journal.db.execute("UPDATE orders_and_fills SET venue_legal_qty=? WHERE rowid=?", (row["venue_legal_qty"], row["rowid"]))
+        journal.db.execute("UPDATE equity_snapshots SET total_equity_usdt=total_equity_usdt+.50 WHERE ts_utc=?", (end - 1,))
+        cash_gap = report(compare(journal.path, feed, now=end + 5000), path)
+        attribution = cash_gap["fee_funding_equity_attribution"]
+        assert cash_gap["gate"] == "FAIL" and not attribution["reconciled"]
+        assert attribution["unattributed_demo_equity_delta_usdt"] == pytest.approx(.50)
+        assert "shadow parity mismatch" in supervise(journal.path, path, tmp_path / "status.md", now=end + 5000)
+        assert journal.meta()["supervisor_halt"]
+
+
+def test_v31b_halt_visibility_and_audited_offline_resume(official, tmp_path, capsys, monkeypatch):
+    import sqlite3
+    from crypto_quant.demo_bot import main
+    from crypto_quant.execution.ledger_db import exclusive_runner
+
+    journal, runner, start = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        resumed_at = start + 2 * BAR_MS
+        runner.cycle(resumed_at + 5000)
+        previous = journal.meta()["halt_reason"]
+        assert previous == "missed 15m heartbeat; retrospective entries disabled"
+        journal.db.execute("UPDATE account_meta SET supervisor_halt=1, supervisor_reason='prior watchdog check', api_errors=2, phase='executing'")
+        notices = []
+        monkeypatch.setenv("DISCORD_WEBHOOK_URL", "test-fixture")
+        monkeypatch.setattr("crypto_quant.execution.agent_supervisor.push", lambda _, msg: notices.append(msg))
+        out = tmp_path / "daily_status.md"
+        supervise(journal.path, tmp_path / "none.md", out, now=resumed_at + 5000, notify=True)
+        status = out.read_text(encoding="utf-8-sig")
+        assert previous in status and "prior watchdog check" in status and previous in notices[0]
+        args = ["--db", str(journal.path), "--clear-halt"]
+        with pytest.raises(SystemExit):
+            main(args + ["--reason", " "])
+        with exclusive_runner(journal.path), pytest.raises(SystemExit):
+            main(args + ["--reason", "runner still locked"])
+        assert not journal.db.execute("SELECT 1 FROM audit WHERE category='operator_resume'").fetchone()
+        with monkeypatch.context() as patch:
+            def mismatch():
+                raise ValueError("frozen hash mismatch")
+            patch.setattr("crypto_quant.demo_bot.verify_frozen", mismatch)
+            with pytest.raises(SystemExit):
+                main(args + ["--reason", "invalid frozen code"])
+        assert main(args + ["--reason", "verified flat after laptop wake", "--adapter", "binance-demo"]) == 0
+        meta = journal.meta()
+        assert not meta["halt_flag"] and not meta["supervisor_halt"] and not meta["api_errors"]
+        assert meta["halt_reason"] is None and meta["supervisor_reason"] is None and meta["phase"] == "ready"
+        assert "demo-once" in capsys.readouterr().out
+        record = journal.db.execute("SELECT detail FROM audit WHERE category='operator_resume'").fetchone()
+        detail = json.loads(record[0])
+        assert detail["reason"] == "verified flat after laptop wake"
+        assert detail["prior_halt_reason"] == previous and detail["prior_supervisor_reason"] == "prior watchdog check"
+        with pytest.raises(sqlite3.IntegrityError):
+            journal.db.execute("DELETE FROM audit WHERE category='operator_resume'")
+        journal.db.execute("UPDATE account_meta SET halt_flag=1, state_json=?", (json.dumps({"pending_buy": {}}),))
+        with pytest.raises(SystemExit):
+            main(args + ["--reason", "unresolved buy acknowledgement"])
+        assert journal.meta()["halt_flag"] and journal.db.execute("SELECT COUNT(*) FROM audit WHERE category='operator_resume'").fetchone()[0] == 1
+
+
+def test_v31b_own_equity_uses_actual_opening_balance_and_own_funding_events():
+    from crypto_quant.execution.parity_reconciler import execution_attribution
+
+    close = {"btc_qty": 0., "eth_qty": 0., "total_equity_usdt": 300.03}
+    mark = {s: {"15m": pd.DataFrame({"mark_close": [100.]})} for s in SYMBOLS}
+    shadow = {"events": [], "equity": 299.5, "gross_equity": 300., "funding": -.5,
+              "funding_events": {(0, "BTCUSDT"): -.5}}
+    actual = execution_attribution([], {}, close, mark, shadow, 300., demo_opening_equity=300.03)
+    assert actual["reconciled"] and actual["unattributed_demo_equity_delta_usdt"] == pytest.approx(0.)
+    assert actual["starting_equity_delta_usdt"] == pytest.approx(.03)
+    assert actual["funding_delta_usdt"] == pytest.approx(.5)

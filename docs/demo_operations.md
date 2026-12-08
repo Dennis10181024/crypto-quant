@@ -57,6 +57,8 @@ Binance Demo 與本機紙上帳戶預設套用主網公開 `exchangeInfo` 的數
 
 輸出位於 `artifacts/demo/parity_report.md` 與 `artifacts/demo/daily_status.md`。新帳本用 **1,000 根已收盤 4H K 線**暖機，SQLite 的 `account_meta.warmup_start_utc` 保存精確 UTC 錨點，對帳沿用同一值。舊帳本在升級前的決策使用原錨點，升級後沿用記錄的新錨點。Shadow 按歷史心跳保存的場域規格重建委託量及持倉，分別列出連續訊號、死帶後動作、委託規格、實際成交及費用／資金費／滑價與權益差異。訂單和 4H 決策分別記錄 `continuous_target_qty`、`venue_legal_qty`、`actual_filled_qty` 及主網攔單的旗標與原因。4H 的連續量是目標持倉，規格委託與成交量按方向計算。Binance Algo 有原生觸發時間時會保存該時間；使用成交時間或模型 K 線代理時，帳本會標記來源。止損滑價由觸發價與實際成交價計算，報告列出樣本數、中位數、最差值及與模型 10 bps 的差。
 
+對帳的硬門檻以每根 K 線當時記錄的 Demo 持倉、權益、報價及場域規格，重算凍結策略的訊號、死帶與委託量。帳本以自身的成交、費用、資金費及收盤標記價逐根核對權益。10 bps 的獨立回放繼續顯示 `shadow_order_drift_count` 與報酬追蹤誤差，實際滑價造成的步長或死帶差異只列在追蹤結果。缺少新版逐步狀態的舊區間會標記資料不足。
+
 Phase 3 私有 Demo 前向驗收須同時符合以下條件。紙上和歷史 Mock 的止損樣本不計入。
 
 - 已完成的 4H 連續訊號對帳為 **100%**，含兩幣分數及權重，且委託規格及實際成交差異可解釋。
@@ -65,3 +67,13 @@ Phase 3 私有 Demo 前向驗收須同時符合以下條件。紙上和歷史 Mo
 - 至少累積 **5 筆實際私有 Demo 原生止損成交**。樣本不足時 `Live readiness` 顯示 `INSUFFICIENT`，與一般回放的 `Gate` 分開。
 
 缺失或無法驗證的伺服器止損、預期 K 線逾 180 秒未到齊、連續三次 API 錯誤、凍結雜湊不符及無法對帳的成交會停新倉。每 UTC 日最多八個一般下單意圖。**15% 與 20% 回撤只記錄告警**，Supervisor 會列入 `daily_status.md`，並在啟用 `-Notify` 且設定 webhook 時發送 Discord 通知。Demo 預設沒有回撤硬停。需要時可明確指定 `--catastrophe-drawdown-halt 0.25` 或更高門檻。Supervisor 的 SQLite 寫入限於停機旗標及原因。排查時保留原始帳本與報告，停掉單一執行程序並在 Demo 核對成交、持倉及有效止損。
+
+## 人工解除停機
+
+`demo-status` 與啟用時的 Discord 通知會列出帳本中的 `halt_reason` 及 `supervisor_reason`。先停止常駐程序，核對持倉與止損，並記下解除原因。若因休眠漏心跳，先執行一次 `demo-once` 完成補帳，再評估是否解除。
+
+```powershell
+& .\.venv\Scripts\python.exe -m crypto_quant.demo_bot --db data/demo/demo_trading.db --clear-halt --reason "verified flat after laptop wake"
+```
+
+這個離線指令會取得帳本的獨占執行鎖，核對凍結雜湊，拒絕尚有 `pending_buy` 的帳本，並在同一筆交易內先追加不可更新或刪除的 `operator_resume` 稽核，再清除停機旗標、原因與 API 錯誤計數。解除後先執行 `demo-once`，確認交易所止損，再重啟常駐程序。解除前生成的對帳報告須重跑，新的工程異常仍會停新倉。

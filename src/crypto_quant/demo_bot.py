@@ -58,10 +58,12 @@ def main(argv=None):
     modes.add_argument("--init", action="store_true")
     modes.add_argument("--once", action="store_true")
     modes.add_argument("--daemon", action="store_true")
+    modes.add_argument("--clear-halt", action="store_true", help="Clear halt flags with an offline operator audit")
     parser.add_argument("--adapter", choices=("local-paper", "binance-demo", "bybit-demo"), default="local-paper")
     parser.add_argument("--capital", type=float, default=300)
     parser.add_argument("--db", type=Path, default=DB_DEFAULT)
     parser.add_argument("--smoke-report", type=Path)
+    parser.add_argument("--reason", help="Required operator explanation for --clear-halt")
     parser.add_argument("--live-mainnet", action="store_true")
     parser.add_argument("--mainnet-spec-overlay", action=argparse.BooleanOptionalAction, default=True,
                         help="Apply public mainnet exchangeInfo to Binance Demo and local paper sizing (default on)")
@@ -77,6 +79,21 @@ def main(argv=None):
         parser.error("Phase 3 has no private production order routes")
     if opts.smoke_report and not (opts.once and opts.adapter == "local-paper" and opts.mainnet_spec_overlay):
         parser.error("--smoke-report requires --once with local-paper and the mainnet overlay")
+    if opts.clear_halt:
+        if not opts.reason or not opts.reason.strip():
+            parser.error("--clear-halt requires a non-empty --reason")
+        try:
+            frozen = verify_frozen()
+            if not opts.db.is_file():
+                raise ValueError("The journal does not exist")
+            with exclusive_runner(opts.db), closing(Journal(opts.db)) as journal:
+                journal.clear_halt(now_ms(), opts.reason, frozen)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        print("Halt cleared and audited. Run demo-once and verify venue stops before restarting the daemon.")
+        return 0
+    if opts.reason is not None:
+        parser.error("--reason is only supported with --clear-halt")
     verify_frozen()
     if opts.init:
         with exclusive_runner(opts.db), closing(Journal(opts.db)):

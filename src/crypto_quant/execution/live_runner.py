@@ -76,6 +76,7 @@ class Book(Ledger):
         self.cash = state.get("cash", self.capital)
         self.pos = {s: Campaign(**p) for s, p in state.get("positions", {}).items()}
         self.real_fill = None
+        self.opening_stops = set()
         if not runner.adapter.remote:
             runner.adapter.stops = {stop.client_id: stop for stop in self.stop_ids.values()}
 
@@ -98,20 +99,20 @@ class Book(Ledger):
             return
         reason = "resize_up" if symbol in self.pos else "entry"
         if self.runner.halted():
-            self.runner.order(self, symbol, side, quantity, bar.open, idx, reason, False)
+            self.runner.order(self, symbol, side, quantity, bar.open, idx, reason, False, sizing_mark=bar.mark_open)
             return
         approx = self.runner.quote(symbol, side, bar.open)
         actual = self.runner.size(symbol, side, quantity, bar.open, False).submit
         if self.gross() + actual * bar.mark_open > (
                 self.equity() + actual * (bar.mark_open - approx) - actual * approx * TAKER + EPS):
             self.runner.order(self, symbol, side, quantity, bar.open, idx, reason, False,
-                              blocked_by="marked_leverage_cap")
+                              blocked_by="marked_leverage_cap", sizing_mark=bar.mark_open)
             return
         pending = {"symbol": symbol, "ref": bar.open, "idx": idx, "gap": target.trail_gap}
         if self.runner.adapter.remote:
             self.runner.private_checkpoint(self, pending)
         try:
-            found = self.runner.order(self, symbol, side, quantity, bar.open, idx, reason, False)
+            found = self.runner.order(self, symbol, side, quantity, bar.open, idx, reason, False, sizing_mark=bar.mark_open)
         except Exception:
             if self.runner.adapter.remote:
                 self.runner.recover_ack(self, pending, self.times[idx])
@@ -136,7 +137,7 @@ class Book(Ledger):
         risk_exit = reason in ("stop", "liquidation", "leverage_exit", "emergency")
         protective = risk_exit or (reason == "signal_exit" and quantity >= position.qty - EPS)
         found = self.runner.order(self, position.symbol, -position.side, quantity, ref, idx,
-                                  reason, True, protective=protective)
+                                  reason, True, protective=protective, sizing_mark=position.mark, phase=phase)
         if found is None:
             return
         self.real_fill = found
@@ -229,7 +230,7 @@ class LiveRunner:
                               self.adapter.mainnet_rules.get(symbol), protective)
 
     def order(self, book, symbol, direction, qty, reference, idx, reason, reduce_only, *,
-              protective=False, blocked_by=None):
+              protective=False, blocked_by=None, sizing_mark=None, phase="open"):
         at = int(book.times[idx])
         protective = protective and reduce_only
         original = qty
@@ -241,6 +242,7 @@ class LiveRunner:
         if not protective and self.journal.count_orders(book.run_id, at) >= MAX_ORDERS:
             blocked = "utc_order_limit"
         active = book.stop_ids.get(symbol)
+        position = book.pos.get(symbol)
         cid = (active.client_id if reason == "stop" and active and not self.adapter.remote else
                client_id(book.run_id, at, symbol, reason))
         previous = self.journal.db.execute(
@@ -259,6 +261,8 @@ class LiveRunner:
                  "mainnet_would_reject": int(sized.mainnet_would_reject), "reduce_only": int(reduce_only),
                  "mainnet_rejection_reason": sized.mainnet_rejection_reason,
                  "notional_reference_price": min(self.quote(symbol, direction, reference), reference),
+                 "pre_order_equity_usdt": book.equity(), "pre_order_pos_qty": position.qty if position else 0.,
+                 "sizing_mark_price": sizing_mark, "execution_phase": phase,
                  "stop_trigger_price": (active.trigger if active else reference) if reason == "stop" else None}
         if blocked:
             self.journal.row("orders_and_fills", {**event, "status": "blocked"})
@@ -395,13 +399,14 @@ class LiveRunner:
                         self.journal.halt(at, f"{symbol} native stop lacks a matching timestamped fill")
                         raise RuntimeError("Private stop execution does not reconcile")
                     sized = self.size(symbol, -position.side, stop.quantity, stop.trigger, True)
+                    phase = "venue_open" if stop_events is not None and realized.venue_ms > at else "venue"
                     self.fill_row({"run_id": book.run_id, "symbol": symbol, "client_order_id": stop.client_id,
                         "side": "sell", "order_type": "STOP_MARKET", "requested_qty": stop.quantity,
                         "ref_open_price": stop.trigger, "reason": "stop", "ts_utc": at,
                         "protective": 1, "reduce_only": 1, "continuous_target_qty": stop.quantity,
                         "venue_legal_qty": sized.legal, "mainnet_would_reject": int(sized.mainnet_would_reject),
                         "mainnet_rejection_reason": sized.mainnet_rejection_reason,
-                        "stop_trigger_price": stop.trigger}, realized)
+                        "stop_trigger_price": stop.trigger, "execution_phase": phase}, realized)
                     book.cooldowns[symbol] = position.side
                     if stop_events is not None:
                         stop_events[symbol] = realized
@@ -576,6 +581,13 @@ class LiveRunner:
                                                             if r["mainnet_rejection_reason"]})) or None,
                 "actual_position_qty": book.pos[symbol].qty if symbol in book.pos else 0.})
 
+    def record_sizing_state(self, book, boundary, bars, targets):
+        state = {"cash": book.cash, "positions": {s: asdict(p) for s, p in book.pos.items()},
+                 "bars": {s: [b.open, b.mark_open, bool(b.tradeable)] for s, b in bars.items()},
+                 "target_symbols": list(targets), "halted": self.halted()}
+        self.journal.row("decision_state", {"run_id": book.run_id, "timestamp_4h_utc": boundary - 1,
+                                            "payload": json.dumps(state, allow_nan=False)})
+
     def close_previous(self, book, closed, start, boundary, had_state):
         if self.adapter.remote:
             pre_open = copy(book)
@@ -592,6 +604,8 @@ class LiveRunner:
                         pre_open.stop_ids.pop(symbol)
                     pre_open.cooldowns[symbol] = pos.side
                     pre_open.cash += fill.quantity * pos.side * (fill.price - pos.basis) - fill.fee
+                else:
+                    book.opening_stops.add(symbol)
             self.snapshots(pre_open, boundary - 1, pre_open_view=True)
             return pre_open
         if not had_state:
@@ -677,9 +691,8 @@ class LiveRunner:
                 strategy_tick = boundary % FOUR_HOURS == 0 and now - boundary <= STALE_MS
                 targets = self.decisions(pre_open, boundary, frames) if strategy_tick and frames is not None else {}
                 if self.adapter.remote:
-                    opened_stops = pre_open.pos.keys() - book.pos.keys()
-                    book.cooldowns.update({s: side for s, side in pre_open.cooldowns.items() if s not in opened_stops})
-                    for symbol in opened_stops:
+                    book.cooldowns.update({s: side for s, side in pre_open.cooldowns.items() if s not in book.opening_stops})
+                    for symbol in book.opening_stops:
                         targets.pop(symbol, None)
                 if boundary % FOUR_HOURS == 0 and not strategy_tick:
                     self.journal.audit(boundary, "late_decision", "4h opening opportunity expired")
@@ -716,6 +729,8 @@ class LiveRunner:
                     elif symbol in book.pos:
                         self.protect(book, symbol, boundary, bars[symbol].open)
                 book.cap(bars, idx, "open")
+                if strategy_tick and frames is not None:
+                    self.record_sizing_state(book, boundary, bars, targets)
                 theoretical = {s: max(0., book.equity()) * t.weight / bars[s].mark_open
                                for s, t in targets.items() if t.weight is not None and bars[s].tradeable}
                 book.apply_targets(targets, bars, idx)

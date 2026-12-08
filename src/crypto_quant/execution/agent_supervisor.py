@@ -1,6 +1,7 @@
 """Read-only telemetry observer. Its only state mutation is the supervisor halt flag."""
 import argparse
 from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,12 @@ PARITY = ROOT / "artifacts" / "demo" / "parity_report.md"
 DB = ROOT / "data" / "demo" / "demo_trading.db"
 
 
-def set_halt(path, reason):
+def last_resume(conn):
+    row = conn.execute("SELECT ts_utc,rowid FROM audit WHERE category='operator_resume' ORDER BY ts_utc DESC,rowid DESC LIMIT 1").fetchone()
+    return tuple(row) if row else None
+
+
+def set_halt(path, reason, observed_resume=None):
     def authorizer(action, table, field, database, cause):
         if action == sqlite3.SQLITE_UPDATE:
             return (sqlite3.SQLITE_OK if table == "account_meta" and field in {"supervisor_halt", "supervisor_reason"}
@@ -29,7 +35,13 @@ def set_halt(path, reason):
 
     with closing(sqlite3.connect(path, timeout=15)) as conn, conn:
         conn.set_authorizer(authorizer)
-        conn.execute("UPDATE account_meta SET supervisor_halt=1, supervisor_reason=? WHERE slot=1", (reason,))
+        conn.execute("BEGIN IMMEDIATE")
+        if last_resume(conn) != observed_resume:
+            return None
+        conn.execute("UPDATE account_meta SET supervisor_halt=1, supervisor_reason=CASE "
+                     "WHEN supervisor_halt=1 AND supervisor_reason IS NOT NULL THEN supervisor_reason ELSE ? END "
+                     "WHERE slot=1", (reason,))
+        return conn.execute("SELECT supervisor_reason FROM account_meta WHERE slot=1").fetchone()[0]
 
 
 def push(url, message):
@@ -55,6 +67,7 @@ def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
     parity_state = "not run"
     with closing(read_only(path)) as conn:
         meta = conn.execute("SELECT * FROM account_meta").fetchone()
+        observed_resume = last_resume(conn)
         if meta is None:
             lines += ["", "Journal initialized. Run the first Demo heartbeat to seed telemetry."]
         else:
@@ -95,26 +108,40 @@ def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
             if parity.is_file():
                 text = parity.read_text(encoding="utf-8-sig")
                 if f"Run identity **{meta['run_id']}**" in text:
-                    for value in ("PASS", "FAIL", "INSUFFICIENT"):
-                        if f"Gate **{value}**" in text:
-                            parity_state = value
-                            break
+                    checked = next((line.removeprefix("Checked UTC ").rstrip(".") for line in text.splitlines()
+                                    if line.startswith("Checked UTC ")), None)
+                    try:
+                        checked_ms = datetime.fromisoformat(checked).timestamp() * 1000 if checked else 0
+                    except ValueError:
+                        checked_ms = 0
+                    if observed_resume and checked_ms <= observed_resume[0]:
+                        parity_state = "rerun after operator resume"
+                    else:
+                        for value in ("PASS", "FAIL", "INSUFFICIENT"):
+                            if f"Gate **{value}**." in text.splitlines():
+                                parity_state = value
+                                break
                 else:
                     parity_state = "report belongs to another run"
             if parity_state == "FAIL":
                 alerts.append("shadow parity mismatch")
             lines += [f"- 24h notional-weighted slippage {average if average is not None else 'no fills'} bps.",
-                      f"- Parity {parity_state}.",
-                      f"- Runner halt {bool(meta['halt_flag'])}. Supervisor halt {bool(meta['supervisor_halt'] or alerts)}."]
-    if alerts:
-        set_halt(path, ", ".join(alerts))
+                      f"- Parity {parity_state}."]
+    if meta is not None:
+        supervisor_reason = set_halt(path, ", ".join(alerts), observed_resume) if alerts else None
+        if meta["halt_flag"]:
+            lines.insert(4, f"- Runner halt_reason {meta['halt_reason'] or 'unrecorded'}")
+        if meta["supervisor_halt"] or supervisor_reason:
+            lines.insert(4, f"- Supervisor supervisor_reason {supervisor_reason or meta['supervisor_reason'] or 'unrecorded'}")
+        lines.append(f"- Runner halt {bool(meta['halt_flag'])}. Supervisor halt {bool(meta['supervisor_halt'] or supervisor_reason)}.")
     lines += ["", "## Watchdog", "", *(["- RED · " + s for s in alerts] or ["- No critical anomaly observed."])]
     if performance:
         lines += ["", "## Performance alerts", "", *["- " + s for s in performance]]
     text = "\n".join(lines) + "\n"
     atomic_bytes(out, text.encode("utf-8-sig"))
     if notify and os.environ.get("DISCORD_WEBHOOK_URL"):
-        push(os.environ["DISCORD_WEBHOOK_URL"], ("🔴 " if alerts else "🟠 " if performance else "") + text)
+        halted = meta is not None and (meta["halt_flag"] or meta["supervisor_halt"])
+        push(os.environ["DISCORD_WEBHOOK_URL"], ("🔴 " if alerts or halted else "🟠 " if performance else "") + text)
     return alerts
 
 
