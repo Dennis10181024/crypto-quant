@@ -8,3 +8,5 @@ data/processed/
 data/raw_oos/
 data/processed_oos/
 artifacts/.tmp/
+.env
+data/demo/

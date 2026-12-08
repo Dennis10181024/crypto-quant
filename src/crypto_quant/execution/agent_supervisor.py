@@ -1,0 +1,120 @@
+"""Read-only telemetry observer. Its only state mutation is the supervisor halt flag."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from ..config import ROOT
+from ..data_collector import atomic_bytes
+from .environment import load_env
+from .ledger_db import read_only
+from .market import iso, now_ms
+
+OUT = ROOT / "artifacts" / "demo" / "daily_status.md"
+PARITY = ROOT / "artifacts" / "demo" / "parity_report.md"
+DB = ROOT / "data" / "demo" / "demo_trading.db"
+
+
+def set_halt(path, reason):
+    def authorizer(action, table, field, database, cause):
+        if action == sqlite3.SQLITE_UPDATE:
+            return (sqlite3.SQLITE_OK if table == "account_meta" and field in {"supervisor_halt", "supervisor_reason"}
+                    else sqlite3.SQLITE_DENY)
+        return sqlite3.SQLITE_OK if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT,
+                                               sqlite3.SQLITE_TRANSACTION) else sqlite3.SQLITE_DENY
+
+    with closing(sqlite3.connect(path, timeout=15)) as conn, conn:
+        conn.set_authorizer(authorizer)
+        conn.execute("UPDATE account_meta SET supervisor_halt=1, supervisor_reason=? WHERE slot=1", (reason,))
+
+
+def push(url, message):
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in ("discord.com", "discordapp.com") or not parsed.path.startswith("/api/webhooks/"):
+        raise ValueError("Discord webhook must be an HTTPS Discord API webhook")
+    from urllib.request import HTTPRedirectHandler, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    data = json.dumps({"content": message[:1800], "allowed_mentions": {"parse": []}}).encode()
+    request = Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with build_opener(NoRedirect).open(request, timeout=12) as response:
+        response.read()
+
+
+def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
+    now = now_ms() if now is None else now
+    lines, alerts = ["# Phase 3 Demo status", "", f"Snapshot UTC {iso(now)}."], []
+    parity_state = "not run"
+    with closing(read_only(path)) as conn:
+        meta = conn.execute("SELECT * FROM account_meta").fetchone()
+        if meta is None:
+            lines += ["", "Journal initialized. Run the first Demo heartbeat to seed telemetry."]
+        else:
+            latest = conn.execute("SELECT * FROM equity_snapshots WHERE run_id=? ORDER BY ts_utc DESC LIMIT 1",
+                                  (meta["run_id"],)).fetchone()
+            average, = conn.execute("SELECT SUM(realized_slippage_bps * fill_price * filled_qty) / "
+                                    "NULLIF(SUM(fill_price * filled_qty),0) FROM orders_and_fills "
+                                    "WHERE run_id=? AND status IN ('filled','partial') AND ts_utc>=?",
+                                    (meta["run_id"], now - 86_400_000)).fetchone()
+            if meta["last_boundary"] is None or now - meta["last_boundary"] > 25 * 60_000:
+                alerts.append("stale heartbeat over 25 minutes")
+            if latest:
+                for symbol in ("btc", "eth"):
+                    if latest[f"{symbol}_qty"] > 0 and latest[f"active_{symbol}_stop"] is None:
+                        alerts.append(f"{symbol.upper()} missing protective stop")
+                peak = meta["peak_equity_usdt"]
+                dd = 1 - latest["total_equity_usdt"] / peak if peak else 0.
+                if dd >= 0.15 - 1e-12:
+                    alerts.append("marked drawdown at or above 15%")
+                lines += ["", f"- Adapter {meta['adapter']}.",
+                          f"- Latest equity {latest['total_equity_usdt']:.4f} USDT. Drawdown {dd:.3%}.",
+                          f"- Gross leverage {latest['gross_leverage']:.6f}×.",
+                          f"- BTC quantity {latest['btc_qty']:g}, stop {latest['active_btc_stop']}.",
+                          f"- ETH quantity {latest['eth_qty']:g}, stop {latest['active_eth_stop']}."]
+            if average is not None and average > 20:
+                alerts.append(f"24h notional-weighted slippage over 20 bps ({average:.3f})")
+            if parity.is_file():
+                text = parity.read_text(encoding="utf-8-sig")
+                if f"Run identity **{meta['run_id']}**" in text:
+                    for value in ("PASS", "FAIL", "INSUFFICIENT"):
+                        if f"Gate **{value}**" in text:
+                            parity_state = value
+                            break
+                else:
+                    parity_state = "report belongs to another run"
+            if parity_state == "FAIL":
+                alerts.append("shadow parity mismatch")
+            lines += [f"- 24h notional-weighted slippage {average if average is not None else 'no fills'} bps.",
+                      f"- Parity {parity_state}.",
+                      f"- Runner halt {bool(meta['halt_flag'])}. Supervisor halt {bool(meta['supervisor_halt'] or alerts)}."]
+    if alerts:
+        set_halt(path, ", ".join(alerts))
+    lines += ["", "## Watchdog", "", *(["- RED · " + s for s in alerts] or ["- No critical anomaly observed."])]
+    text = "\n".join(lines) + "\n"
+    atomic_bytes(out, text.encode("utf-8-sig"))
+    if notify and os.environ.get("DISCORD_WEBHOOK_URL"):
+        push(os.environ["DISCORD_WEBHOOK_URL"], ("🔴 " if alerts else "") + text)
+    return alerts
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=DB)
+    parser.add_argument("--parity", type=Path, default=PARITY)
+    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--notify", action="store_true", help="Explicitly deliver output if the Discord webhook is set")
+    args = parser.parse_args(argv)
+    load_env(ROOT / ".env")
+    supervise(args.db, args.parity, args.out, notify=args.notify)
+    print(args.out.resolve())
+
+
+if __name__ == "__main__":
+    main()
