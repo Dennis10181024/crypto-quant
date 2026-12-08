@@ -1,5 +1,6 @@
 """Compare the durable Demo journal with independent frozen-engine replay."""
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from contextlib import closing
 import json
 import math
@@ -15,33 +16,52 @@ from ..engine import Tape
 from ..oos_replay import RecordingPolicy, scoped, seed_tape
 from ..strategies.trend_strategies import T2_LO, TrendPolicy, four_hour_features
 from .. import trend_engine
-from .ledger_db import read_only
-from .live_runner import verify_frozen
-from .market import FOUR_HOURS, BinancePublic, boundary_for, iso, now_ms
+from .adapters import common_increment, order_quantity, round_step
+from .ledger_db import has_table, read_only, warmup_segments
+from .live_runner import MAX_ORDERS, verify_frozen
+from .market import FOUR_HOURS, BinancePublic, Rules, boundary_for, iso, now_ms
 
 OUT = ROOT / "artifacts" / "demo" / "parity_report.md"
 
 
-def market_window(feed, anchor, start, end):
-    fitted = feed.warm(anchor, end // FOUR_HOURS * FOUR_HOURS, end - 1)
+def market_window(feed, anchor, start, end, *, segments=None):
+    segments = segments or [(start, anchor)]
+    earliest = min(a for _, a in segments)
+    fitted = feed.warm(earliest, end // FOUR_HOURS * FOUR_HOURS, end - 1)
     closed = feed.closed(start, end)
     market, frames = {}, {}
     expected = np.arange(start, end, BAR_MS)
     for symbol in SYMBOLS:
         if not np.array_equal(closed[symbol].open_ms, expected):
             raise ValueError("Shadow 15m input does not cover the entire measured window")
-        if not np.array_equal(fitted[symbol]["four"].open_ms, np.arange(anchor, end // FOUR_HOURS * FOUR_HOURS, FOUR_HOURS)):
+        four = fitted[symbol]["four"]
+        if not np.array_equal(four.open_ms, np.arange(earliest, end // FOUR_HOURS * FOUR_HOURS, FOUR_HOURS)):
             raise ValueError("Shadow warm-up and measured 4h interval are incomplete")
         rates = fitted[symbol]["funding"]
-        frames[symbol] = four_hour_features(fitted[symbol]["four"], rates)
+        windows = []
+        for i, (effective, seed) in enumerate(segments):
+            until = segments[i + 1][0] if i + 1 < len(segments) else end
+            subset = four_hour_features(four.loc[four.open_ms >= seed], rates)
+            windows.append(subset.loc[subset.close_ms.between(effective - 1, until - 2)])
+        frames[symbol] = pd.concat(windows, ignore_index=True)
         market[symbol] = {"15m": closed[symbol], "funding": rates}
     return market, frames, fitted
 
 
-def trace_shadow(market, frames, start, end, capital, slippage):
+def trace_shadow(market, frames, start, end, capital, slippage, specs=None):
     cfg = load_settings()
     tape = Tape(market, cfg)
     actual = []
+    spec_orders = {}
+    day_orders = Counter()
+    # Rule snapshots come from the journal. Order quantities are generated independently
+    # by the frozen ledger, with the venue filter applied before each simulated fill.
+    timelines = {} if specs is None else {s: ([x[0] for x in rows], rows) for s, rows in specs.items()}
+
+    def rules_at(symbol, at):
+        times, rows = timelines.get(symbol, ((), ()))
+        index = bisect_right(times, at) - 1
+        return rows[index][1:] if index >= 0 else (None, None, None, None)
 
     class Scope:
         def __init__(self):
@@ -64,15 +84,54 @@ def trace_shadow(market, frames, start, end, capital, slippage):
     flows = []
 
     class TracedLedger(trend_engine.Ledger):
+        def size(self, symbol, side, qty, ref, idx, reason, protective):
+            at = int(self.times[idx])
+            native, overlay, bid, ask = rules_at(symbol, at)
+            if native is None or reason == "end_of_development":
+                return qty
+            quote = ask if side > 0 else bid
+            notional_price = min(ref, quote if quote is not None else ref * (1 + side * slippage))
+            sized = order_quantity(qty, notional_price, native, overlay, protective)
+            key = (at, symbol, "buy" if side > 0 else "sell", reason)
+            day = at // 86_400_000
+            executable = sized.submit if protective or day_orders[day] < MAX_ORDERS else 0.
+            if executable and not protective:
+                day_orders[day] += 1
+            spec_orders[key] = (sized.legal, sized.mainnet_would_reject)
+            return executable
+
+        def round_stop(self, position, idx):
+            native, overlay, _, _ = rules_at(position.symbol, int(self.times[idx]))
+            if native and position.stop is not None:
+                tick = common_increment(native.tick, overlay.tick) if overlay else native.tick
+                position.stop = round_step(position.stop, tick, up=True)
+
+        def open_risk(self, position, bar, idx):
+            exit_reason = super().open_risk(position, bar, idx)
+            if not exit_reason:
+                self.round_stop(position, idx)
+            return exit_reason
+
         def add(self, symbol, side, quantity, bar, target, idx):
             p = self.pos.get(symbol)
+            reason = "entry" if p is None else "resize_up"
+            quantity = self.size(symbol, side, quantity, bar.open, idx, reason, False)
+            if not quantity:
+                return
             record = (0, 0) if p is None else (p.fees, p.slippage)
             super().add(symbol, side, quantity, bar, target, idx)
             held = self.pos[symbol]
-            actual.append((int(self.times[idx]), symbol, "buy", "entry" if p is None else "resize_up",
+            self.round_stop(held, idx)
+            actual.append((int(self.times[idx]), symbol, "buy", reason,
                            quantity, held.fees - record[0], held.slippage - record[1]))
 
         def reduce(self, p, qty, ref, idx, reason, phase, discretionary=False):
+            protective = reason in ("stop", "liquidation", "leverage_exit", "signal_exit")
+            qty = self.size(p.symbol, -p.side, qty, ref, idx, reason, protective)
+            if not qty:
+                return
+            if math.isclose(qty, p.qty, rel_tol=0, abs_tol=trend_engine.EPS):
+                qty = p.qty
             fee, slip = p.fees, p.slippage
             super().reduce(p, qty, ref, idx, reason, phase, discretionary)
             actual.append((int(self.times[idx]), p.symbol, "sell", reason, qty, p.fees - fee, p.slippage - slip))
@@ -95,7 +154,8 @@ def trace_shadow(market, frames, start, end, capital, slippage):
         for symbol, target in targets.items():
             row = policy.policy.rows[symbol][ts]
             signals[ts, symbol] = (target.weight, row.score, row.vol, row.atr, row.funding)
-    return {"events": events, "signals": signals, "equity": float(run.equity[-2]), "funding": sum(flows)}
+    return {"events": events, "signals": signals, "equity": float(run.equity[-2]), "funding": sum(flows),
+            "spec_orders": spec_orders}
 
 
 def matching_constraint(live, shadow, constraints):
@@ -123,8 +183,12 @@ def compare(path, feed=None, *, now=None):
             return {"gate": "INSUFFICIENT", "run_id": run_id, "adapter": meta["adapter"],
                     "why": "No completed post-start heartbeat is available."}
         end = closes[-1]["ts_utc"] + 1
+        segments = [(ts, anchor) for ts, anchor in warmup_segments(conn, meta) if ts < end]
         uncovered = max(0, (boundary_for(now_ms() if now is None else now) - end) // BAR_MS)
-        observed = conn.execute("SELECT *, CASE WHEN reason='stop' THEN COALESCE(venue_ts_utc, ts_utc) "
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(orders_and_fills)")}
+        telemetry = "stop_trigger_price" in columns
+        stop_clock = "trigger_time_utc, venue_ts_utc" if telemetry else "venue_ts_utc"
+        observed = conn.execute(f"SELECT *, CASE WHEN reason='stop' THEN COALESCE({stop_clock}, ts_utc) "
                                 "ELSE ts_utc END AS execution_ms FROM orders_and_fills WHERE run_id=? AND "
                                 "execution_ms>=? AND execution_ms<? AND status IN ('filled','partial') "
                                 "ORDER BY execution_ms, rowid", (run_id, start, end)).fetchall()
@@ -133,6 +197,20 @@ def compare(path, feed=None, *, now=None):
         funding, = conn.execute("SELECT COALESCE(SUM(cashflow_usdt),0) FROM funding_events "
                                 "WHERE run_id=? AND settlement_utc>=? AND settlement_utc<?",
                                 (run_id, start, end)).fetchone()
+        specs = defaultdict(list)
+        if has_table(conn, "execution_specs"):
+            for r in conn.execute("SELECT * FROM execution_specs WHERE ts_utc>=? AND ts_utc<? ORDER BY ts_utc", (start, end)):
+                native = Rules(**json.loads(r["native"]))
+                overlay = Rules(**json.loads(r["mainnet"])) if r["mainnet"] is not None else None
+                specs[r["symbol"]].append((r["ts_utc"], native, overlay, r["bid"], r["ask"]))
+        recorded_specs = {}
+        if specs and telemetry:
+            for r in conn.execute("SELECT * FROM orders_and_fills WHERE run_id=? AND ts_utc>=? AND ts_utc<? "
+                                  "AND reason IN ('entry','resize_up','resize_down','signal_exit') AND "
+                                  "status IN ('intent','blocked','filled','partial') ORDER BY rowid", (run_id, start, end)):
+                if r["venue_legal_qty"] is not None:
+                    recorded_specs[r["ts_utc"], r["symbol"], r["side"], r["reason"]] = (
+                        r["venue_legal_qty"], bool(r["mainnet_would_reject"]))
         audit = conn.execute("SELECT category,detail FROM audit WHERE ts_utc>=? AND ts_utc<? AND "
                              "category IN ('HALT_NEW_ENTRIES','api_error','late_decision') ORDER BY ts_utc",
                              (start, end)).fetchall()
@@ -146,11 +224,11 @@ def compare(path, feed=None, *, now=None):
             (start, end))}
         previous_four = {(row["symbol"], row["open_ms"]): json.loads(row["payload"]) for row in conn.execute(
             "SELECT symbol,open_ms,payload FROM candles WHERE interval='4h' AND open_ms>=? AND open_ms<?",
-            (meta["warmup_start"], end - FOUR_HOURS + 1))}
+            (min(a for _, a in segments), end - FOUR_HOURS + 1))}
         previous_funding = {(row["symbol"], row["source_ms"]): json.loads(row["payload"]) for row in conn.execute(
             "SELECT symbol,source_ms,payload FROM funding_source WHERE source_ms<?", (end,))}
     feed = feed or BinancePublic()
-    market, frames, fitted = market_window(feed, meta["warmup_start"], start, end)
+    market, frames, fitted = market_window(feed, meta["warmup_start"], start, end, segments=segments)
     feed_differences = []
     for symbol, inputs in market.items():
         for candle in inputs["15m"].itertuples():
@@ -170,10 +248,10 @@ def compare(path, feed=None, *, now=None):
                                   or item["settlement_ms"] != matched.settlement_ms):
                 feed_differences.append(f"{iso(ts)} {symbol} funding source discrepancy")
     feeds = 0 if not feed_differences else len(feed_differences)
-    shadow = trace_shadow(market, frames, start, end, meta["initial_capital_usdt"], 0.0010)
+    shadow = trace_shadow(market, frames, start, end, meta["initial_capital_usdt"], 0.0010, specs)
     realized = float(np.average([o["realized_slippage_bps"] for o in observed],
                       weights=[o["fill_price"] * o["filled_qty"] for o in observed])) if observed else None
-    stressed = (trace_shadow(market, frames, start, end, meta["initial_capital_usdt"], max(0., realized) / 10_000)
+    stressed = (trace_shadow(market, frames, start, end, meta["initial_capital_usdt"], max(0., realized) / 10_000, specs)
                 if realized is not None else shadow)
     demo_signals = {(r["timestamp_4h_utc"], r["symbol"]):
                     ((None if r["action_reason"] in ("deadband", "unavailable") else r["capped_target_w"]),
@@ -206,7 +284,8 @@ def compare(path, feed=None, *, now=None):
         live_qty, ref_qty = sorted(live_groups[k]), sorted(replay_groups[k])
         if len(live_qty) != len(ref_qty) or not np.allclose(live_qty, ref_qty, atol=1e-9, rtol=1e-6):
             discrepancy = f"{iso(k[0])} {k[1]} {k[2]} {k[3]} demo={live_qty} shadow={ref_qty}"
-            constraint = matching_constraint(live_qty, ref_qty, constraints[k])
+            known = specs.get(k[1], [])
+            constraint = matching_constraint(live_qty, ref_qty, constraints[k]) if not known or k[0] < known[0][0] else None
             if constraint:
                 explained.append(discrepancy + f" ({constraint})")
             else:
@@ -218,25 +297,47 @@ def compare(path, feed=None, *, now=None):
     order_score = 100.0 * (1 - len(bad_keys) / len(keys)) if keys else None
     stop_keys = {k for k in keys if k[-1] == "stop"}
     stop_score = 100.0 * (1 - len(bad_keys & stop_keys) / len(stop_keys)) if stop_keys else None
+    simulated_specs = {k: v for k, v in shadow["spec_orders"].items()
+                       if k[-1] in ("entry", "resize_up", "resize_down", "signal_exit")}
+    spec_keys = set(recorded_specs) | set(simulated_specs)
+    spec_diffs = []
+    for key in sorted(spec_keys):
+        seen, expected = recorded_specs.get(key), simulated_specs.get(key)
+        if (seen is None or expected is None or seen[1] != expected[1]
+                or not math.isclose(seen[0], expected[0], rel_tol=1e-6, abs_tol=1e-9)):
+            spec_diffs.append(f"{iso(key[0])} {key[1]} {key[2]} {key[3]} venue spec demo={seen} shadow={expected}")
+    spec_score = 100.0 * (1 - len(spec_diffs) / len(spec_keys)) if spec_keys else None
     unexplained = len(differences)
     gate = ("PASS" if score == 100.0 and not missed_stops and realized is not None and realized <= 15.0
-            and not unexplained and not feeds and not uncovered and any(k[-1] == "stop" for k in replay_groups) else
-            "INSUFFICIENT" if not unexplained and not missing_signal and not feeds and not uncovered and (
+            and not unexplained and not spec_diffs and not feeds and not uncovered and any(k[-1] == "stop" for k in replay_groups) else
+            "INSUFFICIENT" if not unexplained and not spec_diffs and not missing_signal and not feeds and not uncovered and (
                 realized is None or (realized <= 15 and not any(k[-1] == "stop" for k in replay_groups))) else "FAIL")
     capital = meta["initial_capital_usdt"]
+    demo_fees = sum(r["fee_usdt"] or 0.0 for r in observed)
+    shadow_fees = sum(t[5] for t in shadow["events"])
+    stop_slips = [r["stop_slippage_bps"] for r in observed if telemetry and r["stop_slippage_bps"] is not None]
     return {"gate": gate, "run_id": run_id, "adapter": meta["adapter"],
             "start": start, "end": end, "signal_parity": score, "signal_pair_parity": pair_score,
+            "signal_parity_pct": score, "order_spec_parity": spec_score, "spec_order_samples": len(spec_keys),
+            "fee_funding_attribution_diff": {"fee_usdt": demo_fees - shadow_fees,
+                                              "funding_usdt": funding - shadow["funding"]},
+            "realized_vs_modeled_slippage_bps": {"realized": realized, "modeled": 10.,
+                                                  "difference": realized - 10. if realized is not None else None},
+            "stop_slippage_bps": {"fills": len(stop_slips), "mean": float(np.mean(stop_slips)) if stop_slips else None,
+                                  "p95": float(np.percentile(stop_slips, 95)) if stop_slips else None,
+                                  "worst": max(stop_slips, default=None)},
+            "warmup_anchors_utc": [{"effective": iso(ts), "anchor": iso(a)} for ts, a in segments],
             "order_parity": order_score, "stop_parity": stop_score, "uncovered_15m": uncovered,
             "signals": len(signal_keys), "signal_timestamps": clock_count, "order_keys": len(keys), "missed_stops": missed_stops,
             "explained_order_differences": len(explained), "unexplained_order_differences": unexplained,
             "expected_stops": sum(len(rows) for k, rows in replay_groups.items() if k[-1] == "stop"),
-            "slippage_bps": realized, "demo_fees": sum(r["fee_usdt"] or 0.0 for r in observed),
-            "shadow_fees": sum(t[5] for t in shadow["events"]), "demo_funding": funding,
+            "slippage_bps": realized, "demo_fees": demo_fees,
+            "shadow_fees": shadow_fees, "demo_funding": funding,
             "shadow_funding": shadow["funding"], "demo_return": closes[-1]["total_equity_usdt"] / capital - 1,
             "shadow_return": shadow["equity"] / capital - 1, "realized_slippage_return": stressed["equity"] / capital - 1,
             "net_return_tracking_error": (closes[-1]["total_equity_usdt"] - shadow["equity"]) / capital,
             "realized_slippage_tracking_error": (closes[-1]["total_equity_usdt"] - stressed["equity"]) / capital,
-            "diagnostics": [*missing_signal, *differences, *feed_differences],
+            "diagnostics": [*missing_signal, *differences, *spec_diffs, *feed_differences],
             "constraints": explained,
             "audit": [r["category"] + " · " + r["detail"] for r in audit]}
 

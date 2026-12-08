@@ -39,7 +39,34 @@ CREATE TABLE IF NOT EXISTS funding_source (
  symbol TEXT NOT NULL, source_ms INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(symbol,source_ms));
 CREATE TABLE IF NOT EXISTS audit (
  ts_utc INTEGER NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(ts_utc, category, detail));
+CREATE TABLE IF NOT EXISTS execution_specs (
+ ts_utc INTEGER NOT NULL, symbol TEXT NOT NULL, native TEXT NOT NULL, mainnet TEXT, bid REAL, ask REAL,
+ PRIMARY KEY(ts_utc, symbol));
+CREATE TABLE IF NOT EXISTS warmup_segments (
+ start_utc INTEGER PRIMARY KEY, anchor_utc INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS decision_quantities (
+ run_id TEXT NOT NULL, timestamp_4h_utc INTEGER NOT NULL, symbol TEXT NOT NULL,
+ continuous_target_qty REAL, venue_legal_qty REAL NOT NULL, actual_filled_qty REAL NOT NULL,
+ mainnet_would_reject INTEGER NOT NULL, actual_position_qty REAL NOT NULL,
+ PRIMARY KEY(run_id, timestamp_4h_utc, symbol));
 """
+
+ORDER_TELEMETRY = {
+    "continuous_target_qty": "REAL", "venue_legal_qty": "REAL", "actual_filled_qty": "REAL",
+    "mainnet_would_reject": "INTEGER", "reduce_only": "INTEGER", "stop_trigger_price": "REAL",
+    "trigger_time_utc": "INTEGER", "actual_fill_price": "REAL", "stop_slippage_bps": "REAL",
+    "trigger_time_source": "TEXT", "notional_reference_price": "REAL",
+}
+
+
+def has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def warmup_segments(conn, meta):
+    initial = (meta["started_utc"], meta["warmup_start"])
+    return [initial, *map(tuple, conn.execute("SELECT start_utc,anchor_utc FROM warmup_segments ORDER BY start_utc"))] if (
+        has_table(conn, "warmup_segments")) else [initial]
 
 
 def read_only(path):
@@ -90,6 +117,11 @@ class Journal:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        with self.atomic():
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(orders_and_fills)")}
+            for name, storage in ORDER_TELEMETRY.items():
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE orders_and_fills ADD COLUMN {name} {storage}")
 
     def close(self):
         self.db.close()
@@ -129,6 +161,16 @@ class Journal:
         self.db.execute("UPDATE account_meta SET halt_flag=1, halt_reason=COALESCE(halt_reason, ?) WHERE slot=1",
                         (reason,))
         self.audit(ts, "HALT_NEW_ENTRIES", reason)
+
+    def retire_legacy_drawdown_halt(self, ts):
+        meta = self.meta()
+        if meta["halt_reason"] == "15% marked drawdown" and not self.db.execute(
+                "SELECT 1 FROM audit WHERE category='HALT_NEW_ENTRIES' AND detail<>'15% marked drawdown' LIMIT 1").fetchone():
+            self.db.execute("UPDATE account_meta SET halt_flag=0, halt_reason=NULL WHERE slot=1")
+            self.audit(ts, "migration", "Retired Phase 3 drawdown-only runner halt")
+        if meta["supervisor_reason"] == "marked drawdown at or above 15%":
+            self.db.execute("UPDATE account_meta SET supervisor_halt=0, supervisor_reason=NULL WHERE slot=1")
+            self.audit(ts, "migration", "Retired Phase 3 drawdown-only supervisor halt")
 
     def peak(self, equity):
         self.db.execute("UPDATE account_meta SET peak_equity_usdt=MAX(peak_equity_usdt, ?) WHERE slot=1", (equity,))

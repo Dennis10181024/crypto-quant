@@ -1,6 +1,7 @@
 """Local, mock and guarded CCXT adapters for BTC/ETH linear futures."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from math import lcm
 import os
 from urllib.parse import urlsplit
 
@@ -10,7 +11,7 @@ import pandas as pd
 from ..config import BAR_MS, SYMBOLS
 from ..engine import Bar
 from ..trend_engine import SLIPPAGE, TAKER
-from .market import BinancePublic, FeedError, Rules
+from .market import FOUR_HOURS, BinancePublic, FeedError, Rules, now_ms
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class Fill:
     price: float
     fee: float
     venue_ms: int | None = None
+    trigger_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,37 @@ def round_step(quantity, step, up=False):
     return float(units.to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR) * size)
 
 
+def common_increment(native, overlay):
+    if native is None or overlay is None:
+        return native or overlay
+    a, b = Decimal(native), Decimal(overlay)
+    unit = Decimal(1).scaleb(min(a.as_tuple().exponent, b.as_tuple().exponent))
+    return str(unit * lcm(int(a / unit), int(b / unit)))
+
+
+@dataclass(frozen=True)
+class OrderQuantity:
+    legal: float
+    submit: float
+    mainnet_would_reject: bool
+    constraint: str | None
+
+
+def order_quantity(quantity, reference, native, mainnet, protective):
+    step = common_increment(native.step, mainnet.step) if mainnet else native.step
+    legal = round_step(quantity, step)
+    cause = None
+    if legal <= 0:
+        cause = "venue_step"
+    elif not protective and legal * reference < max(native.minimum, mainnet.minimum if mainnet else 0.):
+        legal, cause = 0., "venue_notional"
+    # A compatible Demo close clears actual residual risk even if a legacy position
+    # is off the mainnet grid. The two quantities remain visible in the journal.
+    submit = round_step(quantity, native.step) if protective else legal
+    overlay_blocks = bool(mainnet and (not legal or (protective and submit != legal)))
+    return OrderQuantity(legal, submit, overlay_blocks, cause)
+
+
 class BaseFuturesAdapter:
     name = "adapter"
     remote = False
@@ -51,9 +84,13 @@ class BaseFuturesAdapter:
         self.feed = feed
         self.stops = {}
         self.symbol_rules = None
+        self.mainnet_rules = {}
 
     def start(self):
         self.symbol_rules = self.feed.rules()
+
+    def refresh_mainnet_specs(self, at):
+        return self.mainnet_rules
 
     def place_stop(self, request):
         self.stops[request.client_id] = request
@@ -180,7 +217,7 @@ class CCXTDemo(BaseFuturesAdapter):
             isolated = self.bybit_isolated()
         if self.bybit and not isolated:
             raise RuntimeError("Bybit Demo requires an isolated UTA balance")
-        self.symbol_rules = {}
+        symbol_rules = {}
         for symbol, name in self.names.items():
             found = next((p for p in existing if p["symbol"] == name), None)
             if found and ((not isolated and found.get("marginMode") != "isolated")
@@ -208,8 +245,9 @@ class CCXTDemo(BaseFuturesAdapter):
             steps = [str(market["precision"]["amount"])] + [
                 filters[k]["stepSize"] for k in ("MARKET_LOT_SIZE", "LOT_SIZE") if k in filters
             ]
-            self.symbol_rules[symbol] = Rules(max(steps, key=float), str(market["precision"]["price"]),
-                                              max(10.0, float(limits["cost"]["min"] or 10.0)))
+            symbol_rules[symbol] = Rules(max(steps, key=float), str(market["precision"]["price"]),
+                                         max(10.0, float(limits["cost"]["min"] or 10.0)))
+        self.symbol_rules = symbol_rules
 
     def prepare_quotes(self):
         self.quotes, self.risk_marks = {}, {}
@@ -331,13 +369,16 @@ class CCXTDemo(BaseFuturesAdapter):
             raw = self.exchange.privateGetV5OrderHistory(
                 {"category": "linear", "symbol": request.symbol, "orderLinkId": request.client_id})
             records = raw.get("result", {}).get("list", [])
-            if records and records[0].get("orderStatus") == "Filled":
+            if records and float(records[0].get("cumExecQty") or 0) > 0:
                 return self.fill(self.exchange.parse_order(records[0], self.exchange.market(name)), request.client_id)
         else:
             raw = self.exchange.fapiPrivateGetAlgoOrder({"clientAlgoId": request.client_id})
             actual = raw.get("actualOrderId")
             if actual and str(actual) != "0":
-                return self.fill(self.exchange.fetch_order(str(actual), name), request.client_id)
+                order = self.exchange.fetch_order(str(actual), name)
+                if float(order.get("filled") or 0) > 0:
+                    fill = self.fill(order, request.client_id)
+                    return replace(fill, trigger_ms=int(raw.get("triggerTime") or 0) or None)
         return None
 
     def funding_cashflow(self, symbol, ts):
@@ -349,8 +390,25 @@ class CCXTDemo(BaseFuturesAdapter):
 
 
 class BinanceFuturesDemoAdapter(CCXTDemo):
-    def __init__(self, *, live_mainnet=False):
+    def __init__(self, *, live_mainnet=False, mainnet_spec_overlay=True):
         super().__init__("binanceusdm", "BINANCE", live_mainnet=live_mainnet)
+        self.mainnet_spec_overlay = mainnet_spec_overlay
+        self.mainnet_specs_at = None
+
+    def refresh_mainnet_specs(self, at):
+        if self.mainnet_spec_overlay and (self.mainnet_specs_at is None or at - self.mainnet_specs_at >= FOUR_HOURS):
+            self.mainnet_rules = self.feed.rules()
+            self.mainnet_specs_at = at
+        return self.mainnet_rules
+
+    def market(self, client_id, symbol, direction, qty, reference, reduce_only, *, modeled):
+        if self.mainnet_spec_overlay and not reduce_only:
+            rules = (self.mainnet_rules or self.refresh_mainnet_specs(now_ms()))[symbol]
+            quote = getattr(self, "quotes", {}).get(symbol, (reference, reference))[int(direction > 0)]
+            checked = order_quantity(qty, min(quote, reference), self.symbol_rules[symbol], rules, False)
+            if not checked.submit or checked.submit != qty:
+                raise RuntimeError("Binance Demo market quantity does not meet the mainnet exchangeInfo overlay")
+        return super().market(client_id, symbol, direction, qty, reference, reduce_only, modeled=modeled)
 
 
 class BybitV5DemoAdapter(CCXTDemo):

@@ -145,11 +145,12 @@ def test_native_stop_uses_venue_fill_time_at_the_next_open(official, tmp_path, o
 def test_drawdown_stale_feed_and_three_consecutive_api_errors(official, tmp_path):
     journal, runner, at = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
     with closing(journal):
+        runner = LiveRunner(journal, runner.adapter, catastrophe_drawdown=.25)
         book = Book(runner, journal.meta())
-        book.cash = 255
+        book.cash = 225
         runner.snapshots(book, at + 1)
         assert journal.meta()["halt_flag"] == 1
-        assert "15%" in journal.meta()["halt_reason"]
+        assert "25%" in journal.meta()["halt_reason"]
     stale = tmp_path / "stale"
     journal, runner, at = initialize(stale, official, "2025-10-01T00:15:00Z")
     with closing(journal):
@@ -237,3 +238,153 @@ def test_private_adapters_refuse_production_hosts_before_network(constructor, en
     monkeypatch.setenv("I_UNDERSTAND_REAL_MONEY", "YES")
     with pytest.raises(ValueError, match="only private demo"):
         constructor(live_mainnet=True)
+
+
+def test_v31_full_close_partial_fill_rearms_dust_stop(official, tmp_path, monkeypatch):
+    journal, runner, _ = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        book = Book(runner, journal.meta())
+        price = 47822.5
+        bar = Bar(price, price, price, price, price, price, price, price, 0., True, 1.)
+        symbol = "BTCUSDT"
+        runner.adapter.symbol_rules[symbol] = Rules("0.001", "0.1", 50.)
+        book.add(symbol, 1, .002, bar, Target(.4, trail_gap=1000., trail_close=price), 0)
+        orders = []
+
+        def fill(cid, symbol, direction, qty, reference, reduce_only, *, modeled):
+            orders.append((qty, reduce_only))
+            return Fill(cid, .001, reference, 0.)
+
+        monkeypatch.setattr(runner.adapter, "market", fill)
+        book.apply_targets({symbol: Target(0.)}, {symbol: bar}, 1)
+        assert orders == [(.002, True)]
+        assert book.pos[symbol].qty == .001
+        assert list(runner.adapter.open_stops().values()) == [book.stop_ids[symbol]]
+        assert book.stop_ids[symbol].quantity == .001
+        book.apply_targets({symbol: Target(0.)}, {symbol: bar}, 2)
+        assert orders[-1] == (.001, True) and not book.pos and not runner.adapter.open_stops()
+        row = journal.db.execute("SELECT * FROM orders_and_fills WHERE reason='signal_exit' AND status='partial'").fetchone()
+        assert row["continuous_target_qty"] == .002 and row["actual_filled_qty"] == .001
+
+
+def test_v31_binance_demo_uses_mainnet_exchange_info(official, tmp_path, monkeypatch):
+    monkeypatch.setenv("BINANCE_DEMO_API_KEY", "test-fixture")
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", "test-fixture")
+    adapter = BinanceFuturesDemoAdapter()
+    calls = []
+
+    def exchange_info(endpoint):
+        calls.append(endpoint)
+        return {"symbols": [{"symbol": s, "filters": [
+            {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.001"},
+            {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+            {"filterType": "MIN_NOTIONAL", "notional": "50"}]} for s in SYMBOLS]}
+
+    monkeypatch.setattr(adapter.feed, "request", exchange_info)
+    adapter.symbol_rules = dict.fromkeys(SYMBOLS, Rules("0.0001", "0.01", 10.))
+    journal, runner, at = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        runner.adapter.mainnet_rules = adapter.refresh_mainnet_specs(at)
+        runner.adapter.symbol_rules = adapter.symbol_rules
+        assert adapter.refresh_mainnet_specs(at + BAR_MS)["BTCUSDT"] == Rules("0.001", "0.1", 50.)
+        assert calls == ["exchangeInfo"]
+        book = Book(runner, journal.meta())
+        assert runner.order(book, "BTCUSDT", 1, .0019, 47_822.5, 0, "entry", False) is None
+        assert runner.order(book, "BTCUSDT", 1, .0029, 47_822.5, 1, "entry", False).quantity == .002
+        rows = journal.db.execute("SELECT * FROM orders_and_fills WHERE reason='entry' "
+                                  "AND status IN ('blocked','filled') ORDER BY ts_utc").fetchall()
+        assert [(r["continuous_target_qty"], r["venue_legal_qty"], r["actual_filled_qty"], r["mainnet_would_reject"])
+                for r in rows] == [(.0019, 0., 0., 1), (.0029, .002, .002, 0)]
+
+
+def test_v31_warmup_matches_long_offline_oos_seed(official, tmp_path):
+    from crypto_quant.execution.market import FOUR_HOURS
+    from crypto_quant.execution.parity_reconciler import market_window
+    from crypto_quant.oos_replay import load_warmup
+    from crypto_quant.strategies.trend_strategies import four_hour_features
+
+    journal, runner, at = initialize(tmp_path, official)
+    with closing(journal):
+        anchor = journal.meta()["warmup_start"]
+        assert (at - anchor) // FOUR_HOURS >= 1000
+        _, shadow, _ = market_window(runner.adapter.feed, anchor, at, at + 72 * FOUR_HOURS)
+        warmup = load_warmup()
+        for symbol in SYMBOLS:
+            rates = pd.concat([warmup[symbol]["funding"], official[symbol]["funding"]], ignore_index=True)
+            full = pd.concat([warmup[symbol]["4h"], official[symbol]["4h"]], ignore_index=True)
+            scores = shadow[symbol].set_index("close_ms").score
+            offline = four_hour_features(full, rates).set_index("close_ms").loc[scores.index, "score"]
+            assert len(scores) == 72 and offline.notna().all()
+            assert (scores - offline).abs().max() < 1e-5
+            assert ((scores >= .25) == (offline >= .25)).all()
+            assert scores.loc[at - 1] == runner.frames[symbol].iloc[-1].score
+
+
+def test_v31_drawdown_alert_does_not_halt_but_missing_stop_does(official, tmp_path, monkeypatch):
+    journal, runner, at = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        book = Book(runner, journal.meta())
+        book.cash = 253.5
+        runner.snapshots(book, at + 1)
+        assert not runner.halted()
+        assert journal.db.execute("SELECT detail FROM audit WHERE category='drawdown_alert'").fetchone()
+        notifications = []
+        monkeypatch.setenv("DISCORD_WEBHOOK_URL", "test-fixture")
+        monkeypatch.setattr("crypto_quant.execution.agent_supervisor.push", lambda url, message: notifications.append(message))
+        assert not supervise(journal.path, tmp_path / "absent.md", tmp_path / "status.md", now=at + 2, notify=True)
+        assert "15%" in notifications[0] and not runner.halted()
+        book.cash = 239
+        runner.snapshots(book, at + 3)
+        assert "20%" in journal.db.execute("SELECT detail FROM audit WHERE category='drawdown_alert' "
+                                          "ORDER BY ts_utc DESC LIMIT 1").fetchone()[0]
+        assert not runner.halted()
+        bar = Bar(100, 100, 100, 100, 100, 100, 100, 100, 0., True, 1.)
+        book.add("BTCUSDT", 1, .2, bar, Target(.4, trail_gap=4., trail_close=100.), 1)
+        stop = book.stop_ids["BTCUSDT"]
+        runner.adapter.cancel_stop(stop)
+        runner.protect(book, "BTCUSDT", at + 2 * BAR_MS, 100.)
+        assert runner.halted() and "server stop is missing" in journal.meta()["halt_reason"]
+
+
+def test_v31_native_partial_stop_records_real_trigger_and_rearms(official, tmp_path):
+    journal, runner, at = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
+    with closing(journal):
+        symbol = "BTCUSDT"
+        book = Book(runner, journal.meta())
+        price = 47_822.5
+        bar = Bar(price, price, price, price, price, price, price, price, 0., True, 1.)
+        runner.adapter.symbol_rules[symbol] = Rules("0.001", "0.1", 50.)
+        book.add(symbol, 1, .002, bar, Target(.4, trail_gap=1000., trail_close=price), 0)
+        stop = book.stop_ids[symbol]
+        runner.adapter.cancel_stop(stop)
+        runner.adapter.remote = True
+        runner.adapter.account = lambda: (296., 296., {symbol: (.001, price, stop.trigger - 8)})
+        runner.adapter.stop_fill = lambda request: Fill(request.client_id, .001, stop.trigger - 8, .025, at + 1100, at + 1000)
+        runner.reconciled(book, at + BAR_MS)
+        live = runner.adapter.open_stops()
+        assert runner.halted() and book.pos[symbol].qty == .001 and book.cooldowns[symbol] == 1
+        assert live[book.stop_ids[symbol].client_id].quantity == .001
+        recorded = journal.db.execute("SELECT * FROM orders_and_fills WHERE reason='stop'").fetchone()
+        assert recorded["trigger_time_source"] == "venue_trigger"
+        assert (recorded["stop_trigger_price"], recorded["trigger_time_utc"], recorded["actual_fill_price"]) == (
+            stop.trigger, at + 1000, stop.trigger - 8)
+        assert recorded["stop_slippage_bps"] == pytest.approx(8 / stop.trigger * 10_000)
+
+
+def test_v31_shadow_replays_overlay_rounding_with_stateful_sizes(official, tmp_path):
+    adapter = MockExchangeAdapter(official)
+    adapter.symbol_rules = {s: Rules("0.0001", "0.01", 10.) for s in SYMBOLS}
+    adapter.mainnet_rules = {"BTCUSDT": Rules("0.001", "0.1", 50.), "ETHUSDT": Rules("0.001", "0.01", 20.)}
+    start, end = instant("2025-10-01T00:00:00Z"), instant("2025-10-09T00:00:00Z")
+    with closing(Journal(tmp_path / "overlay.db")) as journal:
+        runner = LiveRunner(journal, adapter)
+        for at in range(start, end + 1, BAR_MS):
+            runner.cycle(at + 5000)
+        result = compare(journal.path, adapter.feed, now=end + 5000)
+        assert result["spec_order_samples"] >= 4 and result["order_keys"] >= 2
+        assert result["signal_parity_pct"] == result["order_spec_parity"] == result["order_parity"] == 100., result
+        assert result["fee_funding_attribution_diff"] == pytest.approx({"fee_usdt": 0., "funding_usdt": 0.})
+        assert result["realized_vs_modeled_slippage_bps"]["difference"] == pytest.approx(0.)
+        assert journal.db.execute("SELECT 1 FROM orders_and_fills WHERE status='filled' "
+                                  "AND continuous_target_qty>venue_legal_qty LIMIT 1").fetchone()
+        assert journal.db.execute("SELECT COUNT(*) FROM decision_quantities").fetchone()[0] >= 90

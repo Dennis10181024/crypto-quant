@@ -137,8 +137,11 @@ class BinancePublic:
         for symbol in SYMBOLS:
             filters = {f["filterType"]: f for f in records[symbol]["filters"]}
             steps = [filters[key]["stepSize"] for key in ("MARKET_LOT_SIZE", "LOT_SIZE") if key in filters]
-            limit = filters.get("MIN_NOTIONAL", {})
-            result[symbol] = Rules(max((x for x in steps if float(x) > 0), key=float),
-                                   filters["PRICE_FILTER"]["tickSize"],
-                                   max(10.0, float(limit.get("notional", limit.get("minNotional", 10)))))
+            limit = filters["MIN_NOTIONAL"]
+            step = max((x for x in steps if float(x) > 0), key=float)
+            tick = filters["PRICE_FILTER"]["tickSize"]
+            minimum = float(limit["notional"] if "notional" in limit else limit["minNotional"])
+            if not np.isfinite([float(step), float(tick), minimum]).all() or float(tick) <= 0 or minimum <= 0:
+                raise FeedError(f"Invalid exchangeInfo filters for {symbol}")
+            result[symbol] = Rules(step, tick, max(10., minimum))
         return result

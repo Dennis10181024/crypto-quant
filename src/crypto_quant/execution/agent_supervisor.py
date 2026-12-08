@@ -51,6 +51,7 @@ def push(url, message):
 def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
     now = now_ms() if now is None else now
     lines, alerts = ["# Phase 3 Demo status", "", f"Snapshot UTC {iso(now)}."], []
+    performance = []
     parity_state = "not run"
     with closing(read_only(path)) as conn:
         meta = conn.execute("SELECT * FROM account_meta").fetchone()
@@ -63,6 +64,16 @@ def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
                                     "NULLIF(SUM(fill_price * filled_qty),0) FROM orders_and_fills "
                                     "WHERE run_id=? AND status IN ('filled','partial') AND ts_utc>=?",
                                     (meta["run_id"], now - 86_400_000)).fetchone()
+            recent = conn.execute("SELECT detail FROM audit WHERE category='drawdown_alert' AND ts_utc>=? "
+                                  "AND ts_utc<=? ORDER BY ts_utc DESC", (now - 86_400_000, now))
+            performance.extend(dict.fromkeys(row[0] for row in recent))
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders_and_fills)")}
+            if "stop_slippage_bps" in columns:
+                count, avg, worst = conn.execute("SELECT COUNT(stop_slippage_bps), AVG(stop_slippage_bps), "
+                    "MAX(stop_slippage_bps) FROM orders_and_fills WHERE run_id=? AND ts_utc>=?",
+                    (meta["run_id"], now - 86_400_000)).fetchone()
+                if count:
+                    lines += ["", f"- 24h stop fills {count}. Stop slippage mean {avg:.3f} bps, worst {worst:.3f} bps."]
             if meta["last_boundary"] is None or now - meta["last_boundary"] > 25 * 60_000:
                 alerts.append("stale heartbeat over 25 minutes")
             if latest:
@@ -71,8 +82,9 @@ def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
                         alerts.append(f"{symbol.upper()} missing protective stop")
                 peak = meta["peak_equity_usdt"]
                 dd = 1 - latest["total_equity_usdt"] / peak if peak else 0.
-                if dd >= 0.15 - 1e-12:
-                    alerts.append("marked drawdown at or above 15%")
+                level = 20 if dd + 1e-12 >= .20 else 15 if dd + 1e-12 >= .15 else 0
+                if level and not any(f"{level}%" in alert for alert in performance):
+                    performance.append(f"Marked drawdown {dd:.3%} is above the {level}% alert level.")
                 lines += ["", f"- Adapter {meta['adapter']}.",
                           f"- Latest equity {latest['total_equity_usdt']:.4f} USDT. Drawdown {dd:.3%}.",
                           f"- Gross leverage {latest['gross_leverage']:.6f}×.",
@@ -97,10 +109,12 @@ def supervise(path, parity=PARITY, out=OUT, *, now=None, notify=False):
     if alerts:
         set_halt(path, ", ".join(alerts))
     lines += ["", "## Watchdog", "", *(["- RED · " + s for s in alerts] or ["- No critical anomaly observed."])]
+    if performance:
+        lines += ["", "## Performance alerts", "", *["- " + s for s in performance]]
     text = "\n".join(lines) + "\n"
     atomic_bytes(out, text.encode("utf-8-sig"))
     if notify and os.environ.get("DISCORD_WEBHOOK_URL"):
-        push(os.environ["DISCORD_WEBHOOK_URL"], ("🔴 " if alerts else "") + text)
+        push(os.environ["DISCORD_WEBHOOK_URL"], ("🔴 " if alerts else "🟠 " if performance else "") + text)
     return alerts
 
 

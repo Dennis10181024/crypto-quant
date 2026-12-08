@@ -33,6 +33,8 @@ Phase 3 使用凍結的 T2_Trend4H_LO。每次啟動與每輪心跳皆檢查 pre
 
 Binance 採用 Demo Algo STOP_MARKET，Bybit 使用 V5 的條件式市場 Reduce-Only 賣單。兩者皆以成交價序列觸發。狀態更新採用已確認成交量，發出市場增倉後立即確認原生止損。為避免中斷保護，先確認新的 reduce-only 止損，再撤舊單。若新單無法確認且現有保護不足，執行層會嘗試保護性減倉並記錄 halt。意圖已記錄但回覆不明時先停新倉，啟動後對帳，禁止重送相同入場。不同程序不可共用同一個 Demo 帳戶。私有 API 成交與止損須在具備金鑰時先做帳戶整合驗證。
 
+Binance Demo 預設套用主網公開 `exchangeInfo` 的數量步長、價格刻度與最低名目，並保留 Demo 場域本身的限制。執行程序每四小時更新一次規格快取，將心跳採用的版本寫入 SQLite。若僅要測 Demo 自身規格，可用 `python -m crypto_quant.demo_bot --once --adapter binance-demo --no-mainnet-spec-overlay`，建議使用獨立帳本。合規的 reduce-only 全平與保護性退出豁免最低名目。既有 Demo 殘量若只符合 Demo 數量步長，退出仍按原生步長送出，並留下主網不相容標記。部分成交後立即核對或重掛實際剩餘量的止損。 [Binance 公開規格](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information)
+
 - Binance 的 Demo 基於 CCXT Demo URL。Binance Algo 下單與查單使用官方路由。 [Binance Algo API](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order)
 - Bybit 使用 Demo host 且須以 Demo 介面配置 API 金鑰。 [Bybit V5 Demo](https://bybit-exchange.github.io/docs/v5/demo) · [Bybit 條件式下單](https://bybit-exchange.github.io/docs/v5/order/create-order)
 
@@ -51,6 +53,6 @@ Binance 採用 Demo Algo STOP_MARKET，Bybit 使用 V5 的條件式市場 Reduce
     .\scripts\run.ps1 demo-parity -DemoDb data/demo/demo_trading.db
     .\scripts\run.ps1 demo-status -DemoDb data/demo/demo_trading.db
 
-輸出位於 artifacts/demo/parity_report.md 與 artifacts/demo/daily_status.md。每次對帳使用指定資料庫的起始時間、固定暖機錨點、已完成 15m 時段與獨立凍結引擎。比對 4H 權重、交易方向、數量和止損事件，並計算費用、資金成本、10 bps 與實測滑價的報酬與差額。尚無完整交易及止損樣本時顯示 INSUFFICIENT。只有當日誌記載的精度或最低名目限制與該筆 Shadow 需求及實際數量同時相符，報告才將該筆委託差異列為有明確原因。後續持倉變動仍逐筆比較。私有 Demo 的止損以成交時間確定屬於收盤前或下一根開盤後，場域行情及帳戶費率的實際影響仍需用 Demo 交易驗證。
+輸出位於 artifacts/demo/parity_report.md 與 artifacts/demo/daily_status.md。新帳本用 **1,000 根已收盤 4H K 線**暖機，錨點記入 SQLite，對帳沿用同一錨點。舊帳本在升級前的決策使用原錨點，升級後沿用記錄的新錨點。Shadow 按歷史心跳保存的場域規格重建委託量及持倉，分別列出訊號、委託規格、實際成交、費用、資金成本及滑價的差異。尚無完整交易及止損樣本時顯示 INSUFFICIENT。訂單逐筆記錄連續數量、規格量與實際成交量。4H 決策另列連續目標部位、按方向計算的規格委託量及實際成交量。Binance Algo 有原生觸發時間時會保存該時間；使用成交時間或模型 K 線代理時，帳本會標記來源。止損滑價以觸發價及實際成交價計算，包含跳空。
 
-HALT_NEW_ENTRIES 會在標記回撤達 15%、預期 K 線逾 180 秒仍未到齊、連續三次 API 錯誤或其他無法對帳時鎖定。每 UTC 日最多八個一般下單意圖。開倉與部分調整須符合最低名目金額，符合數量步長的 reduce-only 全平和保護性退出豁免。Supervisor 不讀取金鑰也不接觸交易所，它的 SQLite 寫入限定 supervisor_halt 和原因。排查時保留原始帳本與報告，停掉單一執行程序後確認已完成成交、是否還有持倉及有效止損，再由操作者決定是否續跑。遇到不明倉位時，先在 Demo UI 核對持倉及保護單。
+缺失或無法驗證的伺服器止損、預期 K 線逾 180 秒未到齊、連續三次 API 錯誤、凍結雜湊不符及部分成交等異常會停新倉。每 UTC 日最多八個一般下單意圖。**15% 與 20% 回撤只記錄告警**，Supervisor 會列入報告，並在啟用 `-Notify` 且設定 webhook 時發送 Discord 通知。需要額外回撤硬停時，可明確指定 `--catastrophe-drawdown 0.25` 或更高門檻。Supervisor 的 SQLite 寫入限於停機旗標及原因。排查時保留原始帳本與報告，停掉單一執行程序並在 Demo 核對成交、持倉及有效止損。

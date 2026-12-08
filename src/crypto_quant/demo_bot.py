@@ -50,6 +50,10 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, default=DB_DEFAULT)
     parser.add_argument("--smoke-report", type=Path)
     parser.add_argument("--live-mainnet", action="store_true")
+    parser.add_argument("--mainnet-spec-overlay", action=argparse.BooleanOptionalAction, default=True,
+                        help="Apply public mainnet exchangeInfo to Binance Demo sizing (default on)")
+    parser.add_argument("--catastrophe-drawdown", type=float,
+                        help="Optional hard halt as a fraction of peak equity, at least 0.25")
     opts = parser.parse_args(argv)
     load_env(ROOT / ".env")
     if opts.live_mainnet:
@@ -65,11 +69,13 @@ def main(argv=None):
         with exclusive_runner(opts.db), closing(Journal(opts.db)):
             print(f"Initialized {opts.db.resolve()}")
         return 0
-    adapter = {"local-paper": LocalLivePaperAdapter, "binance-demo": BinanceFuturesDemoAdapter,
-               "bybit-demo": BybitV5DemoAdapter}[opts.adapter]()
+    if opts.adapter == "binance-demo":
+        adapter = BinanceFuturesDemoAdapter(mainnet_spec_overlay=opts.mainnet_spec_overlay)
+    else:
+        adapter = {"local-paper": LocalLivePaperAdapter, "bybit-demo": BybitV5DemoAdapter}[opts.adapter]()
     try:
         with exclusive_runner(opts.db), closing(Journal(opts.db)) as journal:
-            runner = LiveRunner(journal, adapter, opts.capital)
+            runner = LiveRunner(journal, adapter, opts.capital, catastrophe_drawdown=opts.catastrophe_drawdown)
             if opts.once:
                 stamp = now_ms()
                 result = runner.cycle(stamp)
