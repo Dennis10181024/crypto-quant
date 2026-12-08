@@ -611,6 +611,36 @@ def test_native_discord_push_identifies_the_application(monkeypatch):
     assert request.get_header("User-agent") == "DiscordBot (https://github.com/Dennis10181024/crypto-quant, 3.1c)"
 
 
+@pytest.mark.parametrize(("margin_type", "leverage", "valid"), [
+    ("ISOLATED", "1", True), ("CROSSED", "1", False), ("ISOLATED", "2", False),
+])
+def test_binance_demo_checks_open_v3_position_against_symbol_config(margin_type, leverage, valid, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("BINANCE_DEMO_API_KEY", "test-fixture")
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", "test-fixture")
+    adapter = BinanceFuturesDemoAdapter()
+    exchange = Mock()
+    # CCXT cannot extract leverage from a Binance positionRisk V3 row.
+    exchange.fetch_positions.return_value = [{"symbol": "ETH/USDT:USDT", "contracts": .016, "side": "long",
+        "hedged": False, "marginMode": "isolated", "leverage": None, "entryPrice": 1424.,
+        "markPrice": 1425., "unrealizedPnl": .016}]
+    exchange.fapiPrivateGetSymbolConfig.return_value = [{"symbol": "ETHUSDT", "marginType": margin_type,
+                                                        "leverage": leverage}]
+    exchange.fetch_balance.return_value = {"USDT": {"total": 5000.016}}
+    exchange.market.return_value = {"contractSize": 1, "limits": {"cost": {"min": 20.}},
+                                    "info": {}, "precision": {"amount": .001, "price": .01}}
+    adapter.exchange = exchange
+    if valid:
+        adapter.start()
+        assert adapter.account() == (5000., 5000.016, {"ETHUSDT": (.016, 1424., 1425.)})
+    else:
+        with pytest.raises(RuntimeError, match="isolated 1x"):
+            adapter.start()
+        with pytest.raises(RuntimeError, match="isolated 1x"):
+            adapter.account()
+
+
 def test_duplicate_heartbeat_verifies_fresh_private_start_without_replaying(official, tmp_path, monkeypatch):
     journal, _, start = initialize(tmp_path, official)
     with closing(journal):

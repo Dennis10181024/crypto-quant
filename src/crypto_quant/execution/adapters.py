@@ -226,6 +226,19 @@ class CCXTDemo(BaseFuturesAdapter):
     def bybit_isolated(self):
         return self.exchange.privateGetV5AccountInfo()["result"].get("marginMode") == "ISOLATED_MARGIN"
 
+    def binance_isolated_1x(self, symbol):
+        rows = self.exchange.fapiPrivateGetSymbolConfig({"symbol": symbol})
+        return isinstance(rows, list) and any(
+            row.get("symbol") == symbol and str(row.get("marginType")).upper() == "ISOLATED"
+            and float(row.get("leverage") or 0) == 1 for row in rows
+        )
+
+    def position_isolated_1x(self, symbol, position, bybit_isolated):
+        if self.bybit:
+            return bybit_isolated and float(position.get("leverage") or 0) == 1
+        # Binance positionRisk V3 omits leverage and marginType. Verify both using signed symbol settings.
+        return self.binance_isolated_1x(symbol)
+
     def start(self):
         exchange = self.exchange
         exchange.load_markets()
@@ -242,8 +255,7 @@ class CCXTDemo(BaseFuturesAdapter):
         symbol_rules = {}
         for symbol, name in self.names.items():
             found = next((p for p in existing if p["symbol"] == name), None)
-            if found and ((not isolated and found.get("marginMode") != "isolated")
-                          or float(found.get("leverage") or 0) != 1):
+            if found and not self.position_isolated_1x(symbol, found, isolated):
                 raise RuntimeError(f"An existing {symbol} position lacks isolated 1x margin")
             if not found:
                 if self.bybit or (not existing and name == next(iter(self.names.values()))):
@@ -299,11 +311,12 @@ class CCXTDemo(BaseFuturesAdapter):
             qty = float(item.get("contracts") or 0)
             if not qty:
                 continue
-            if (item["symbol"] not in self.names.values() or item.get("side") != "long" or item.get("hedged")
-                    or (not isolated and item.get("marginMode") != "isolated") or float(item.get("leverage") or 0) != 1):
+            name = item["symbol"]
+            symbol = name.split("/")[0] + "USDT"
+            if (self.names.get(symbol) != name or item.get("side") != "long" or item.get("hedged")
+                    or not self.position_isolated_1x(symbol, item, isolated)):
                 raise RuntimeError("Demo account position failed the isolated 1x one-way policy")
-            positions[item["symbol"].split("/")[0] + "USDT"] = (
-                qty, float(item["entryPrice"]), float(item["markPrice"]))
+            positions[symbol] = (qty, float(item["entryPrice"]), float(item["markPrice"]))
             unrealized += float(item.get("unrealizedPnl") or 0)
         return (total, total + unrealized, positions) if self.bybit else (total - unrealized, total, positions)
 
@@ -337,9 +350,7 @@ class CCXTDemo(BaseFuturesAdapter):
                 valid = self.bybit_isolated() and any(int(row["positionIdx"]) == 0
                     and float(row.get("leverage") or 0) == 1 for row in rows)
             else:
-                rows = self.exchange.fapiPrivateGetSymbolConfig({"symbol": symbol})
-                valid = isinstance(rows, list) and any(row["symbol"] == symbol and row["marginType"].upper() == "ISOLATED"
-                    and float(row["leverage"]) == 1 for row in rows)
+                valid = self.binance_isolated_1x(symbol)
             if not valid:
                 raise RuntimeError("Venue refused to verify isolated 1x settings before entry")
         side = "buy" if direction > 0 else "sell"
