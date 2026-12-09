@@ -11,7 +11,29 @@ from .execution.adapters import BinanceFuturesDemoAdapter, BybitV5DemoAdapter, L
 from .execution.environment import load_env
 from .execution.ledger_db import Journal, exclusive_runner
 from .execution.live_runner import DB_DEFAULT, WARMUP_BARS, LiveRunner, verify_frozen
-from .execution.market import BUFFER_MS, FOUR_HOURS, iso, now_ms
+from .execution.market import BUFFER_MS, FOUR_HOURS, FeedError, boundary_for, iso, now_ms
+
+
+class CycleClock:
+    def __init__(self, feed):
+        self.server_time = getattr(feed, "server_time", None)
+        self.anchor = None
+
+    def now(self):
+        if self.server_time is not None:
+            try:
+                stamp = self.server_time()
+            except FeedError:
+                pass
+            else:
+                self.anchor = stamp, time.monotonic_ns()
+                return stamp
+        local = now_ms()
+        if self.anchor is None:
+            return local
+        # During an outage, keep the last exchange clock moving without applying Windows clock jumps.
+        stamp, sampled = self.anchor
+        return min(local, stamp + (time.monotonic_ns() - sampled) // 1_000_000)
 
 
 def smoke(path, runner, result, observed_now):
@@ -108,8 +130,9 @@ def main(argv=None):
     try:
         with exclusive_runner(opts.db), closing(Journal(opts.db)) as journal:
             runner = LiveRunner(journal, adapter, opts.capital, catastrophe_drawdown=opts.catastrophe_drawdown_halt)
+            clock = CycleClock(adapter.feed)
             if opts.once:
-                stamp = now_ms()
+                stamp = clock.now()
                 result = runner.cycle(stamp)
                 if opts.smoke_report:
                     if result["status"] != "ok":
@@ -119,15 +142,15 @@ def main(argv=None):
                 return 0
             delay = 5
             while True:
-                stamp = now_ms()
                 try:
+                    stamp = clock.now()
+                    sampled = time.monotonic()
                     result = runner.cycle(stamp)
                     if result["status"] == "ok":
                         print(result, flush=True)
                     delay = 5
-                    current = now_ms()
-                    following = (current - BUFFER_MS) // BAR_MS * BAR_MS + BAR_MS + BUFFER_MS
-                    time.sleep(max(0.1, (following - current) / 1000))
+                    following = boundary_for(stamp) + BAR_MS + BUFFER_MS
+                    time.sleep(max(0.1, (following - stamp) / 1000 - (time.monotonic() - sampled)))
                 except ValueError:
                     raise
                 except Exception as failure:

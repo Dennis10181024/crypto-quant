@@ -675,6 +675,9 @@ class LiveRunner:
                         self.journal.halt(boundary, "demo startup requires the configured flat account balance")
                         raise RuntimeError("Demo startup requires the configured flat account balance")
                     book.cash = cash
+                # Observe the new trade and mark bars before requesting the prior close.
+                # The remote journal autocommits; a failed opening probe must write no 15m rows.
+                bars = self.adapter.feed.opening(boundary)
                 closed = self.adapter.feed.closed(start, boundary)
                 if any(not np.array_equal(frame.open_ms, np.arange(start, boundary, BAR_MS))
                        for frame in closed.values()):
@@ -708,7 +711,6 @@ class LiveRunner:
                         targets.pop(symbol, None)
                 if boundary % FOUR_HOURS == 0 and not strategy_tick:
                     self.journal.audit(boundary, "late_decision", "4h opening opportunity expired")
-                bars = self.adapter.feed.opening(boundary)
                 idx = (boundary - book.times.origin) // BAR_MS
                 for symbol, pos in book.pos.items():
                     pos.mark = bars[symbol].mark_open

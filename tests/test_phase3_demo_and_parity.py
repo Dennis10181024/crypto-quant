@@ -12,7 +12,7 @@ from crypto_quant.execution.adapters import BinanceFuturesDemoAdapter, BybitV5De
 from crypto_quant.execution.agent_supervisor import supervise
 from crypto_quant.execution.ledger_db import Journal
 from crypto_quant.execution.live_runner import Book, LiveRunner, verify_frozen
-from crypto_quant.execution.market import FeedError
+from crypto_quant.execution.market import BUFFER_MS, FeedError
 from crypto_quant.execution.parity_reconciler import compare, matching_constraint, report
 from crypto_quant.oos_data import load_verified
 from crypto_quant.oos_protocol import authorize
@@ -33,7 +33,7 @@ def initialize(tmp_path, official, start="2025-10-01T00:00:00Z"):
     journal = Journal(tmp_path / "demo.db")
     runner = LiveRunner(journal, MockExchangeAdapter(official))
     at = instant(start)
-    runner.cycle(at + 5000)
+    runner.cycle(at + BUFFER_MS)
     return journal, runner, at
 
 
@@ -42,8 +42,8 @@ def test_real_multiweek_demo_matches_frozen_backtest(official, tmp_path):
     with closing(journal):
         end = instant("2025-11-02T00:00:00Z")
         for utc in range(start + BAR_MS, end + 1, BAR_MS):
-            runner.cycle(utc + 5000)
-        result = report(compare(journal.path, runner.adapter.feed, now=end + 5000), tmp_path / "parity_report.md")
+            runner.cycle(utc + BUFFER_MS)
+        result = report(compare(journal.path, runner.adapter.feed, now=end + BUFFER_MS), tmp_path / "parity_report.md")
         assert result["signals"] >= 60 and result["expected_stops"] > 0 and result["order_keys"] > 5
         assert result["gate"] == "PASS", result
         assert result["signal_parity"] == result["order_parity"] == result["stop_parity"] == 100.0
@@ -56,7 +56,7 @@ def test_restart_rejects_duplicate_boundary_and_preserves_identical_sqlite_rows(
     with closing(journal):
         before = list(journal.db.iterdump())
         restarted = LiveRunner(journal, MockExchangeAdapter(official))
-        result = restarted.cycle(start + 5500)
+        result = restarted.cycle(start + BUFFER_MS + 500)
         assert result["status"] == "duplicate"
         assert list(journal.db.iterdump()) == before
 
@@ -166,7 +166,7 @@ def test_drawdown_stale_feed_and_three_consecutive_api_errors(official, tmp_path
         runner.adapter.feed.closed = fail
         for i in range(3):
             with pytest.raises(FeedError):
-                runner.cycle(at + BAR_MS + 5000 + i * 1000)
+                runner.cycle(at + BAR_MS + BUFFER_MS + i * 1000)
         assert journal.meta()["api_errors"] == 3
         assert "three consecutive" in journal.meta()["halt_reason"]
 
@@ -188,7 +188,7 @@ def test_frozen_hash_refuses_mutation_and_halts_existing_account(official, tmp_p
     with closing(journal):
         runner.hashes = lambda: verify_frozen(other)
         with pytest.raises(ValueError, match="hash mismatch"):
-            runner.cycle(at + BAR_MS + 5000)
+            runner.cycle(at + BAR_MS + BUFFER_MS)
         assert journal.meta()["halt_flag"]
 
 
@@ -382,8 +382,8 @@ def test_v31_shadow_replays_overlay_rounding_with_stateful_sizes(official, tmp_p
     with closing(Journal(tmp_path / "overlay.db")) as journal:
         runner = LiveRunner(journal, adapter)
         for at in range(start, end + 1, BAR_MS):
-            runner.cycle(at + 5000)
-        result = compare(journal.path, adapter.feed, now=end + 5000)
+            runner.cycle(at + BUFFER_MS)
+        result = compare(journal.path, adapter.feed, now=end + BUFFER_MS)
         assert result["spec_order_samples"] >= 4 and result["order_keys"] >= 2
         assert result["signal_parity_pct"] == result["order_spec_parity"] == result["order_parity"] == 100., result
         assert result["fee_funding_attribution_diff"] == pytest.approx({"fee_usdt": 0., "funding_usdt": 0.})
@@ -477,29 +477,29 @@ def test_v31b_stateful_bookticker_parity_and_tamper_detection(official, tmp_path
         runner = LiveRunner(journal, adapter, capital=1500)
         for at in range(start, end + 1, BAR_MS):
             adapter.boundary = at
-            runner.cycle(at + 5000)
+            runner.cycle(at + BUFFER_MS)
         path = tmp_path / "parity.md"
-        baseline = report(compare(journal.path, feed, now=end + 5000), path)
+        baseline = report(compare(journal.path, feed, now=end + BUFFER_MS), path)
         assert baseline["order_parity"] < 100., baseline
         assert baseline["gate"] != "FAIL", baseline
         assert baseline["shadow_order_drift_count"] > 0
         assert baseline["signal_parity_pct"] == baseline["order_spec_parity"] == baseline["action_parity_pct"] == 100.
         assert baseline["fee_funding_equity_attribution"]["reconciled"]
         assert baseline["net_return_tracking_error"] != 0. and baseline["slippage_bps"] < 10.
-        assert not supervise(journal.path, path, tmp_path / "status.md", now=end + 5000)
+        assert not supervise(journal.path, path, tmp_path / "status.md", now=end + BUFFER_MS)
         assert not journal.meta()["supervisor_halt"]
 
         row = journal.db.execute("SELECT rowid,venue_legal_qty FROM orders_and_fills WHERE status='filled' AND reason='entry' LIMIT 1").fetchone()
         journal.db.execute("UPDATE orders_and_fills SET venue_legal_qty=venue_legal_qty+.001 WHERE rowid=?", (row["rowid"],))
-        tampered = compare(journal.path, feed, now=end + 5000)
+        tampered = compare(journal.path, feed, now=end + BUFFER_MS)
         assert tampered["gate"] == "FAIL" and tampered["order_spec_parity"] < 100.
         journal.db.execute("UPDATE orders_and_fills SET venue_legal_qty=? WHERE rowid=?", (row["venue_legal_qty"], row["rowid"]))
         journal.db.execute("UPDATE equity_snapshots SET total_equity_usdt=total_equity_usdt+.50 WHERE ts_utc=?", (end - 1,))
-        cash_gap = report(compare(journal.path, feed, now=end + 5000), path)
+        cash_gap = report(compare(journal.path, feed, now=end + BUFFER_MS), path)
         attribution = cash_gap["fee_funding_equity_attribution"]
         assert cash_gap["gate"] == "FAIL" and not attribution["reconciled"]
         assert attribution["unattributed_demo_equity_delta_usdt"] == pytest.approx(.50)
-        assert "shadow parity mismatch" in supervise(journal.path, path, tmp_path / "status.md", now=end + 5000)
+        assert "shadow parity mismatch" in supervise(journal.path, path, tmp_path / "status.md", now=end + BUFFER_MS)
         assert journal.meta()["supervisor_halt"]
 
 
@@ -511,7 +511,7 @@ def test_v31b_halt_visibility_and_audited_offline_resume(official, tmp_path, cap
     journal, runner, start = initialize(tmp_path, official, "2025-10-01T00:15:00Z")
     with closing(journal):
         resumed_at = start + 2 * BAR_MS
-        runner.cycle(resumed_at + 5000)
+        runner.cycle(resumed_at + BUFFER_MS)
         previous = journal.meta()["halt_reason"]
         assert previous == "missed 15m heartbeat; retrospective entries disabled"
         journal.db.execute("UPDATE account_meta SET supervisor_halt=1, supervisor_reason='prior watchdog check', api_errors=2, phase='executing'")
@@ -519,7 +519,7 @@ def test_v31b_halt_visibility_and_audited_offline_resume(official, tmp_path, cap
         monkeypatch.setenv("DISCORD_WEBHOOK_URL", "test-fixture")
         monkeypatch.setattr("crypto_quant.execution.agent_supervisor.push", lambda _, msg: notices.append(msg))
         out = tmp_path / "daily_status.md"
-        supervise(journal.path, tmp_path / "none.md", out, now=resumed_at + 5000, notify=True)
+        supervise(journal.path, tmp_path / "none.md", out, now=resumed_at + BUFFER_MS, notify=True)
         status = out.read_text(encoding="utf-8-sig")
         assert previous in status and "prior watchdog check" in status and previous in notices[0]
         args = ["--db", str(journal.path), "--clear-halt"]
@@ -656,7 +656,82 @@ def test_duplicate_heartbeat_verifies_fresh_private_start_without_replaying(offi
 
         monkeypatch.setattr(adapter, "start", record_start)
         restarted = LiveRunner(journal, adapter)
-        assert restarted.cycle(start + 5500) == {"status": "duplicate", "boundary": start, "startup_verified": True}
-        assert restarted.cycle(start + 6000)["status"] == "duplicate"
+        assert restarted.cycle(start + BUFFER_MS + 500) == {"status": "duplicate", "boundary": start, "startup_verified": True}
+        assert restarted.cycle(start + BUFFER_MS + 1000)["status"] == "duplicate"
         assert calls == [True]
         assert list(journal.db.iterdump()) == existing
+
+
+@pytest.mark.parametrize("missing", ["opening", "closed"])
+def test_private_15m_snapshot_waits_for_open_and_final_close(official, tmp_path, monkeypatch, missing):
+    adapter = MockExchangeAdapter(official)
+    adapter.remote = True  # Exercise the real autocommit path.
+    adapter.risk_marks = {}
+    monkeypatch.setattr(adapter, "account", lambda: (300., 300., {}), raising=False)
+    feed = adapter.feed
+    start = instant("2025-10-01T00:15:00Z")
+    at = start + BAR_MS
+    opening, closed = feed.opening, feed.closed
+    early = False
+    calls = []
+
+    def observed_open(boundary):
+        calls.append("opening")
+        if early and missing == "opening":
+            raise FeedError("New opening print unavailable")
+        return opening(boundary)
+
+    def observed_closed(lo, hi):
+        calls.append("closed")
+        if early and missing == "closed":
+            raise FeedError("Closed data unavailable")
+        frames = closed(lo, hi)
+        if early and hi == at:
+            frames["BTCUSDT"].loc[0, ["close", "mark_close"]] *= .99
+        return frames
+
+    monkeypatch.setattr(feed, "opening", observed_open)
+    monkeypatch.setattr(feed, "closed", observed_closed)
+    with closing(Journal(tmp_path / "private_retry.db")) as journal:
+        runner = LiveRunner(journal, adapter)
+        assert runner.cycle(start + BUFFER_MS)["status"] == "ok"
+        calls.clear()
+        early = True
+        with pytest.raises(FeedError):
+            runner.cycle(at + BUFFER_MS)
+        rows = "SELECT payload FROM candles WHERE interval='15m' AND open_ms=? ORDER BY symbol"
+        assert journal.db.execute(rows, (start,)).fetchall() == []
+        assert journal.meta()["last_boundary"] == start
+        assert calls == (["opening"] if missing == "opening" else ["opening", "closed"])
+
+        early = False
+        assert runner.cycle(at + BUFFER_MS + 5000)["status"] == "ok"
+        cached = [json.loads(row[0]) for row in journal.db.execute(rows, (start,))]
+        final = closed(start, at)
+        assert len(cached) == len(SYMBOLS)
+        for symbol, row in zip(SYMBOLS, cached):
+            for field in ("open", "high", "low", "close", "mark_open", "mark_high", "mark_low", "mark_close"):
+                assert row[field] == final[symbol].iloc[0][field]
+        result = compare(journal.path, feed, now=at + BUFFER_MS + 5000)
+        assert not any("source discrepancy" in item for item in result["diagnostics"])
+
+
+def test_demo_clock_respects_binance_buffer_with_fast_windows_clock(monkeypatch):
+    from crypto_quant import demo_bot
+    from crypto_quant.execution.market import BUFFER_MS, BinancePublic, boundary_for
+
+    boundary = instant("2026-12-10T04:15:00Z")
+    assert BUFFER_MS == 20_000
+    exchange_times = iter((boundary + 5_000, boundary + 10_000, boundary + 19_999, boundary + 20_000))
+    feed = BinancePublic()
+    monkeypatch.setattr(feed, "request", lambda endpoint: {"serverTime": next(exchange_times)} if endpoint == "time" else {})
+    monkeypatch.setattr(demo_bot, "now_ms", lambda: boundary + 60_000)
+    clock = demo_bot.CycleClock(feed)
+    assert [boundary_for(clock.now()) for _ in range(4)] == [boundary - BAR_MS] * 3 + [boundary]
+
+    def offline(endpoint):
+        raise FeedError("Server clock unavailable")
+
+    monkeypatch.setattr(feed, "request", offline)
+    assert boundary_for(clock.now()) == boundary
+    assert demo_bot.CycleClock(feed).now() == boundary + 60_000

@@ -12,7 +12,7 @@ from ..config import BAR_MS, FUND_MS, SYMBOLS
 from ..engine import Bar
 
 FOUR_HOURS = 16 * BAR_MS
-BUFFER_MS = 5_000
+BUFFER_MS = 20_000
 STALE_MS = 180_000
 FIELDS = ("open_ms", "open", "high", "low", "close", "volume", "close_ms")
 
@@ -50,6 +50,15 @@ class BinancePublic:
                 return json.load(response)
         except (OSError, ValueError) as failure:
             raise FeedError(f"Binance public request failed at {endpoint}: {type(failure).__name__}") from failure
+
+    def server_time(self):
+        try:
+            stamp = int(self.request("time")["serverTime"])
+        except (KeyError, TypeError, ValueError, OverflowError) as failure:
+            raise FeedError("Invalid Binance server time") from failure
+        if stamp <= 0:
+            raise FeedError("Invalid Binance server time")
+        return stamp
 
     def candles(self, symbol, interval, start, end, *, mark=False):
         step = {"15m": BAR_MS, "4h": FOUR_HOURS}[interval]
